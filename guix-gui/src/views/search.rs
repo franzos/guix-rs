@@ -122,7 +122,12 @@ fn result_list(results: &[PackageSummary], selected: Option<usize>) -> Element<'
     let mut col = Column::new().spacing(4);
     for (i, p) in results.iter().enumerate() {
         let row_content = column![
-            text(p.name.clone()).font(BOLD).size(14),
+            row![
+                text(p.name.clone()).font(BOLD).size(14),
+                text(p.version.clone()).size(11).color(MUTED),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
             text(truncate(&p.synopsis, SYNOPSIS_CHAR_LIMIT)).size(11),
         ]
         .spacing(2);
@@ -231,10 +236,10 @@ fn detail_pane(app: &App) -> Element<'_, Message> {
                 .padding([8, 20])
                 .style(styles::btn_danger)
                 .on_press_maybe((!busy).then(|| Message::RemoveRequested(spec))),
-            PaneAction::Install(name) => button(text(crate::t!("search-install")).size(13))
+            PaneAction::Install(spec) => button(text(crate::t!("search-install")).size(13))
                 .padding([8, 20])
                 .style(styles::btn_primary)
-                .on_press_maybe((!busy).then(|| Message::InstallRequested(name))),
+                .on_press_maybe((!busy).then(|| Message::InstallRequested(spec))),
         };
         col = col.push(row![action_btn].spacing(8));
     }
@@ -263,10 +268,14 @@ pub fn pane_action(
 ) -> PaneAction {
     match install_state(installed, &row.name) {
         InstallState::Plain(ip) | InstallState::Sandboxed(ip) => PaneAction::Remove(ip.spec()),
-        InstallState::NotInstalled => PaneAction::Install(match row.sandbox.as_ref() {
-            Some(v) if sandboxed => v.name.clone(),
-            _ => row.name.clone(),
-        }),
+        InstallState::NotInstalled => {
+            let name = match row.sandbox.as_ref() {
+                Some(v) if sandboxed => &v.name,
+                _ => &row.name,
+            };
+            // A variant is only paired with a base of its own version.
+            PaneAction::Install(format!("{name}@{}", row.version))
+        }
     }
 }
 
@@ -427,11 +436,11 @@ pub(crate) mod tests {
         let row = summary("transmission", Some("transmission-sandboxed"), "gui");
         assert_eq!(
             pane_action(&row, &[], false),
-            PaneAction::Install("transmission".to_owned())
+            PaneAction::Install("transmission@1.0".to_owned())
         );
         assert_eq!(
             pane_action(&row, &[], true),
-            PaneAction::Install("transmission-sandboxed".to_owned())
+            PaneAction::Install("transmission-sandboxed@1.0".to_owned())
         );
     }
 
@@ -440,7 +449,7 @@ pub(crate) mod tests {
         let row = summary("hello", None, "out");
         assert_eq!(
             pane_action(&row, &[], true),
-            PaneAction::Install("hello".to_owned())
+            PaneAction::Install("hello@1.0".to_owned())
         );
         let list = vec![installed("hello", "out", None)];
         assert_eq!(

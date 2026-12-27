@@ -166,6 +166,21 @@ updates-last-pulled-root = Dernière récupération (root) : { $age }.
 updates-last-pulled-root-never = Dernière récupération (root) : jamais.
 updates-last-reconfigured = Dernière reconfiguration : { $age }.
 updates-last-reconfigured-never = Dernière reconfiguration : jamais (pas un hôte Guix System ?).
+age-just-now = à l'instant
+age-minutes = { $count ->
+    [one] il y a { $count } minute
+   *[other] il y a { $count } minutes
+}
+age-hours = { $count ->
+    [one] il y a { $count } heure
+   *[other] il y a { $count } heures
+}
+age-days = { $count ->
+    [one] il y a { $count } jour
+   *[other] il y a { $count } jours
+}
+age-months = il y a { $count } mois
+age-over-year = il y a plus d'un an
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = Action administrateur requise
@@ -201,11 +216,11 @@ progress-running = En cours ({ $count }) :
 progress-counts = { $built }/{ $started } construits, { $dl_done }/{ $dl_started } téléchargés ({ $mb } MB)
 progress-counts-started = { $started } constructions démarrées
 progress-started-builds = Constructions démarrées ({ $count }) :
-progress-build-line = { "  - " }{ $name } [building]
+progress-build-line = { "  - " }{ $name } [en construction]
 progress-build-item = { "  - " }{ $status ->
-    [done] { $name } [done]
-    [failed] { $name } [FAILED]
-   *[other] { $name } [building]
+    [done] { $name } [terminé]
+    [failed] { $name } [ÉCHEC]
+   *[other] { $name } [en construction]
 }
 progress-finished = Terminé ({ $done } réussis, { $failed } échoués) :
 progress-and-more = ... et { $count } de plus
@@ -405,7 +420,9 @@ sandbox-perm-audio = Audio : lecture et microphone
 sandbox-perm-camera = Caméra
 sandbox-perm-gpu = Accélération graphique (GPU)
 sandbox-perm-user-namespaces = Espaces de noms utilisateur (l'appli crée son propre bac à sable interne)
+sandbox-perm-ssh-agent = Agent SSH (peut se connecter avec vos clés)
 sandbox-perm-file-args = Fichiers passés en ligne de commande (lecture seule)
+sandbox-perm-working-directory = Le dossier depuis lequel elle est lancée (lecture et écriture)
 sandbox-perm-read-folders = Peut lire
 sandbox-perm-write-folders = Peut lire et écrire
 sandbox-perm-display-wayland = Affichage : Wayland

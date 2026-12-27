@@ -186,11 +186,11 @@ impl PackageOps {
                                      a*))) \
                              (fold-packages \
                                (lambda (p a) \
-                                 (cond ((not (string-contains (package-name p) {q})) a) \
+                                 (cond ((not (string-contains-ci (package-name p) {q})) a) \
                                        ((sandbox-of p) \
                                         (let ((b (base-of p))) \
                                           (cond ((not b) (emit p #f a)) \
-                                                ((string-contains (package-name b) {q}) a) \
+                                                ((string-contains-ci (package-name b) {q}) a) \
                                                 (else (emit b p a))))) \
                                        (else (emit p (variant-of p) a)))) \
                                '()))))) \

@@ -160,15 +160,33 @@ updates-load-paths = { $count ->
 updates-confirm-reconfigure-btn = Confirmar reconfiguración
 updates-loading-channels = Cargando canales...
 updates-error-channels = Error al cargar los canales: { $error }
-updates-last-pulled = Última obtención: hace { $age }.
+updates-last-pulled = Última obtención: { $age }.
 updates-last-pulled-never = Última obtención: nunca.
 updates-channels-none = Canales: (ninguno detectado).
 updates-channels = Canales: { $list }.
 updates-channel-no-commit = (sin commit)
-updates-last-pulled-root = Última obtención (root): hace { $age }.
+updates-last-pulled-root = Última obtención (root): { $age }.
 updates-last-pulled-root-never = Última obtención (root): nunca.
-updates-last-reconfigured = Última reconfiguración: hace { $age }.
+updates-last-reconfigured = Última reconfiguración: { $age }.
 updates-last-reconfigured-never = Última reconfiguración: nunca (¿no es un host con Guix System?).
+age-just-now = ahora mismo
+age-minutes = { $count ->
+    [one] hace { $count } minuto
+   *[other] hace { $count } minutos
+}
+age-hours = { $count ->
+    [one] hace { $count } hora
+   *[other] hace { $count } horas
+}
+age-days = { $count ->
+    [one] hace { $count } día
+   *[other] hace { $count } días
+}
+age-months = { $count ->
+    [one] hace { $count } mes
+   *[other] hace { $count } meses
+}
+age-over-year = hace más de un año
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = Se requiere acción de administrador
@@ -204,11 +222,11 @@ progress-running = En ejecución ({ $count }):
 progress-counts = { $built }/{ $started } compilados, { $dl_done }/{ $dl_started } descargados ({ $mb } MB)
 progress-counts-started = { $started } compilaciones iniciadas
 progress-started-builds = Compilaciones iniciadas ({ $count }):
-progress-build-line = { "  - " }{ $name } [building]
+progress-build-line = { "  - " }{ $name } [compilando]
 progress-build-item = { "  - " }{ $status ->
-    [done] { $name } [done]
-    [failed] { $name } [FAILED]
-   *[other] { $name } [building]
+    [done] { $name } [completado]
+    [failed] { $name } [FALLIDO]
+   *[other] { $name } [compilando]
 }
 progress-finished = Terminado ({ $done } completados, { $failed } fallidos):
 progress-and-more = ... y { $count } más
@@ -408,7 +426,9 @@ sandbox-perm-audio = Audio: reproducción y micrófono
 sandbox-perm-camera = Cámara
 sandbox-perm-gpu = Aceleración gráfica (GPU)
 sandbox-perm-user-namespaces = Espacios de nombres de usuario (la app crea su propio sandbox interno)
+sandbox-perm-ssh-agent = Agente SSH (puede iniciar sesión con tus claves)
 sandbox-perm-file-args = Archivos pasados en la línea de órdenes (solo lectura)
+sandbox-perm-working-directory = La carpeta desde la que se inicia (lectura y escritura)
 sandbox-perm-read-folders = Puede leer
 sandbox-perm-write-folders = Puede leer y escribir
 sandbox-perm-display-wayland = Pantalla: Wayland

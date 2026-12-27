@@ -25,6 +25,7 @@ use crate::recommended::RECOMMENDED;
 use crate::settings::{probe_first_run_config, Settings, Tab};
 use crate::styles::{self, BG, PRIMARY, TEXT};
 use crate::terminal_buffer::TerminalBuffer;
+use crate::util::version_cmp;
 use crate::views::sandbox::{install_state, InstallState, SessionType};
 use crate::views::{about, channels as channels_view, home, installed, search, system, updates};
 use guix_gui::discovery::{DiscoveredChannel, DiscoveredPackage, Discovery, DiscoveryError};
@@ -122,7 +123,7 @@ pub struct SearchState {
     pub truncated: bool,
     pub last_limit: usize,
     /// When set, the next successful `SearchCompleted` will auto-select
-    /// the result whose `name` matches exactly. Consumed on completion
+    /// the newest result whose `name` matches exactly. Consumed on completion
     /// regardless of whether the match is found — a stray name from a
     /// stale Home click shouldn't latch onto an unrelated future query.
     pub pending_select: Option<String>,
@@ -140,6 +141,19 @@ pub struct PendingSwap {
 }
 
 impl SearchState {
+    fn term(&self) -> &str {
+        self.query.trim()
+    }
+
+    fn newest_named(&self, name: &str) -> Option<usize> {
+        self.results
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.name == name)
+            .max_by(|(_, a), (_, b)| version_cmp(&a.version, &b.version))
+            .map(|(i, _)| i)
+    }
+
     fn select(&mut self, selected: Option<usize>) {
         self.selected = selected;
         self.sandboxed = false;
@@ -319,6 +333,7 @@ pub enum Message {
     ChannelsRollbackConfirmed,
     ChannelsRollbackDismissed,
 
+    /// A package spec: `name` or `name@version`.
     InstallRequested(String),
 
     AppMetadataLoaded {
@@ -598,12 +613,12 @@ impl App {
                 )
             }
             Message::SearchDebounceTick(seq) => {
-                if seq != self.search.query_seq || self.search.query.trim().is_empty() {
+                if seq != self.search.query_seq || self.search.term().is_empty() {
                     return Task::none();
                 }
                 self.search.error = None;
                 self.search.searching = true;
-                let q = self.search.query.clone();
+                let q = self.search.term().to_owned();
                 let Some(g) = self.guix.clone() else {
                     return Task::none();
                 };
@@ -634,9 +649,7 @@ impl App {
                             self.search.select(None);
                             self.search.error = None;
                             if let Some(name) = self.search.pending_select.take() {
-                                if let Some(i) =
-                                    self.search.results.iter().position(|p| p.name == name)
-                                {
+                                if let Some(i) = self.search.newest_named(&name) {
                                     self.search.select(Some(i));
                                     return self.spawn_app_metadata_fetch(i);
                                 }
@@ -1990,7 +2003,7 @@ impl App {
                     base: p.name.clone(),
                     to_sandboxed: true,
                     remove: ip.spec(),
-                    install: variant.name.clone(),
+                    install: format!("{}@{}", variant.name, p.version),
                 });
             }
             InstallState::Sandboxed(ip) if !on => {
@@ -1999,7 +2012,7 @@ impl App {
                         base: p.name.clone(),
                         to_sandboxed: false,
                         remove: ip.spec(),
-                        install: format!("{}:{}", info.base, info.output),
+                        install: format!("{}@{}:{}", info.base, p.version, info.output),
                     });
                 }
             }
@@ -2712,6 +2725,57 @@ pub(crate) mod tests {
              against an idle repl"
         );
         assert!(app.search.results.is_empty());
+    }
+
+    #[test]
+    fn query_is_trimmed() {
+        let mut app = test_app();
+        let _ = app.update(Message::SearchInputChanged("  gimp ".into()));
+        assert_eq!(app.search.query, "  gimp ");
+        assert_eq!(app.search.term(), "gimp");
+    }
+
+    #[test]
+    fn pending_select_picks_the_newest_version() {
+        use crate::views::search::tests::summary;
+        let row = |name: &str, version: &str| PackageSummary {
+            version: version.to_owned(),
+            ..summary(name, None, "out")
+        };
+        for versions in [["9.5.0", "11.5.0"], ["11.5.0", "9.5.0"]] {
+            let mut app = test_app();
+            app.search.pending_select = Some("wine".into());
+            let _ = app.update(Message::SearchCompleted {
+                seq: app.search.query_seq,
+                result: Ok(Carrier::new(SearchFastResult {
+                    results: vec![
+                        row("wine-staging", "12.0"),
+                        row("wine", versions[0]),
+                        row("wine", versions[1]),
+                    ],
+                    truncated: false,
+                    limit: 10,
+                })),
+            });
+            let picked = &app.search.results[app.search.selected.expect("selected")];
+            assert_eq!(
+                (picked.name.as_str(), picked.version.as_str()),
+                ("wine", "11.5.0")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_rows_show_the_version() {
+        use crate::views::search::tests::summary;
+        let mut app = test_app();
+        app.guix = Some(missing_guix());
+        app.active_tab = Tab::Search;
+        app.search.results = vec![PackageSummary {
+            version: "9.5.0".to_owned(),
+            ..summary("wine", None, "out")
+        }];
+        assert!(rendered_text(&app).await.contains("9.5.0"));
     }
 
     #[test]
@@ -3475,7 +3539,7 @@ pub(crate) mod tests {
         let _ = app.update(Message::SandboxToggled(true));
         assert_eq!(
             app.search.pending_swap,
-            swap(true, "transmission:gui", "transmission-sandboxed")
+            swap(true, "transmission:gui", "transmission-sandboxed@1.0")
         );
         assert!(!app.search.sandboxed);
     }
@@ -3493,7 +3557,7 @@ pub(crate) mod tests {
         let _ = app.update(Message::SandboxToggled(false));
         assert_eq!(
             app.search.pending_swap,
-            swap(false, "transmission-sandboxed:out", "transmission:gui")
+            swap(false, "transmission-sandboxed:out", "transmission@1.0:gui")
         );
         let _ = app.update(Message::SwapCancelled);
         assert!(app.search.pending_swap.is_none());

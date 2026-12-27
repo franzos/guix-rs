@@ -165,6 +165,24 @@ updates-last-pulled-root = Ultimo recupero (root): { $age }.
 updates-last-pulled-root-never = Ultimo recupero (root): mai.
 updates-last-reconfigured = Ultima riconfigurazione: { $age }.
 updates-last-reconfigured-never = Ultima riconfigurazione: mai (non è un host Guix System?).
+age-just-now = proprio ora
+age-minutes = { $count ->
+    [one] { $count } minuto fa
+   *[other] { $count } minuti fa
+}
+age-hours = { $count ->
+    [one] { $count } ora fa
+   *[other] { $count } ore fa
+}
+age-days = { $count ->
+    [one] { $count } giorno fa
+   *[other] { $count } giorni fa
+}
+age-months = { $count ->
+    [one] { $count } mese fa
+   *[other] { $count } mesi fa
+}
+age-over-year = più di un anno fa
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = Azione amministratore richiesta
@@ -200,11 +218,11 @@ progress-running = In esecuzione ({ $count }):
 progress-counts = { $built }/{ $started } compilati, { $dl_done }/{ $dl_started } scaricati ({ $mb } MB)
 progress-counts-started = { $started } compilazioni avviate
 progress-started-builds = Compilazioni avviate ({ $count }):
-progress-build-line = { "  - " }{ $name } [building]
+progress-build-line = { "  - " }{ $name } [in compilazione]
 progress-build-item = { "  - " }{ $status ->
-    [done] { $name } [done]
-    [failed] { $name } [FAILED]
-   *[other] { $name } [building]
+    [done] { $name } [completato]
+    [failed] { $name } [NON RIUSCITO]
+   *[other] { $name } [in compilazione]
 }
 progress-finished = Terminato ({ $done } completati, { $failed } non riusciti):
 progress-and-more = ... e altri { $count }
@@ -404,7 +422,9 @@ sandbox-perm-audio = Audio: riproduzione e microfono
 sandbox-perm-camera = Fotocamera
 sandbox-perm-gpu = Accelerazione grafica (GPU)
 sandbox-perm-user-namespaces = Spazi dei nomi utente (l'app crea la propria sandbox interna)
+sandbox-perm-ssh-agent = Agente SSH (può accedere con le tue chiavi)
 sandbox-perm-file-args = File passati sulla riga di comando (sola lettura)
+sandbox-perm-working-directory = La cartella da cui viene avviata (lettura e scrittura)
 sandbox-perm-read-folders = Può leggere
 sandbox-perm-write-folders = Può leggere e scrivere
 sandbox-perm-display-wayland = Schermo: Wayland

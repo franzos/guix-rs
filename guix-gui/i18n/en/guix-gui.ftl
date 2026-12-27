@@ -173,6 +173,24 @@ updates-last-pulled-root = Last pulled (root): { $age }.
 updates-last-pulled-root-never = Last pulled (root): never.
 updates-last-reconfigured = Last reconfigured: { $age }.
 updates-last-reconfigured-never = Last reconfigured: never (not a Guix System host?).
+age-just-now = Just now
+age-minutes = { $count ->
+    [one] { $count } minute ago
+   *[other] { $count } minutes ago
+}
+age-hours = { $count ->
+    [one] { $count } hour ago
+   *[other] { $count } hours ago
+}
+age-days = { $count ->
+    [one] { $count } day ago
+   *[other] { $count } days ago
+}
+age-months = { $count ->
+    [one] { $count } month ago
+   *[other] { $count } months ago
+}
+age-over-year = over a year ago
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = Administrator action needed
@@ -416,7 +434,9 @@ sandbox-perm-audio = Audio: playback and microphone
 sandbox-perm-camera = Camera
 sandbox-perm-gpu = Graphics acceleration (GPU)
 sandbox-perm-user-namespaces = User namespaces (the app builds its own inner sandbox)
+sandbox-perm-ssh-agent = SSH agent (can sign in with your keys)
 sandbox-perm-file-args = Files passed on the command line (read-only)
+sandbox-perm-working-directory = The folder it's started from (read and write)
 sandbox-perm-read-folders = Can read
 sandbox-perm-write-folders = Can read and write
 sandbox-perm-display-wayland = Display: Wayland

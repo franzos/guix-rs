@@ -124,6 +124,17 @@ async fn repl_search_fast_hello() {
     );
 }
 
+#[tokio::test]
+async fn search_fast_ignores_case() {
+    let g = Guix::discover().await.expect("discover");
+    let results = g.package().search_fast("HELLO").await.expect("search_fast");
+    assert!(
+        results.iter().any(|p| p.name == "hello"),
+        "expected `hello`, got: {:?}",
+        results.iter().map(|p| &p.name).collect::<Vec<_>>()
+    );
+}
+
 /// S1 verification: each eval runs in a fresh `(guile-user)`-style module,
 /// so a `(define + -)` in eval N cannot rebind `+` for eval N+1.
 #[tokio::test]

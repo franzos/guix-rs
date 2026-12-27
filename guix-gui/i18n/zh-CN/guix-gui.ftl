@@ -154,6 +154,12 @@ updates-last-pulled-root = 上次拉取（root）：{ $age }。
 updates-last-pulled-root-never = 上次拉取（root）：从未。
 updates-last-reconfigured = 上次重新配置：{ $age }。
 updates-last-reconfigured-never = 上次重新配置：从未（不是 Guix System 主机？）。
+age-just-now = 刚刚
+age-minutes = { $count } 分钟前
+age-hours = { $count } 小时前
+age-days = { $count } 天前
+age-months = { $count } 个月前
+age-over-year = 一年多以前
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = 需要管理员操作
@@ -189,11 +195,11 @@ progress-running = 正在运行（{ $count }）：
 progress-counts = 已构建 { $built }/{ $started }，已下载 { $dl_done }/{ $dl_started }（{ $mb } MB）
 progress-counts-started = 已开始 { $started } 个构建
 progress-started-builds = 已开始的构建（{ $count }）：
-progress-build-line = { "  - " }{ $name } [building]
+progress-build-line = { "  - " }{ $name } [正在构建]
 progress-build-item = { "  - " }{ $status ->
-    [done] { $name } [done]
-    [failed] { $name } [FAILED]
-   *[other] { $name } [building]
+    [done] { $name } [完成]
+    [failed] { $name } [失败]
+   *[other] { $name } [正在构建]
 }
 progress-finished = 已完成（{ $done } 个完成，{ $failed } 个失败）：
 progress-and-more = ……还有 { $count } 个
@@ -372,7 +378,9 @@ sandbox-perm-audio = 音频：播放和麦克风
 sandbox-perm-camera = 摄像头
 sandbox-perm-gpu = 图形加速（GPU）
 sandbox-perm-user-namespaces = 用户命名空间（应用会构建自己的内部沙盒）
+sandbox-perm-ssh-agent = SSH 代理（可以使用你的密钥登录）
 sandbox-perm-file-args = 通过命令行传入的文件（只读）
+sandbox-perm-working-directory = 启动时所在的文件夹（可读写）
 sandbox-perm-read-folders = 可读取
 sandbox-perm-write-folders = 可读写
 sandbox-perm-display-wayland = 显示：Wayland

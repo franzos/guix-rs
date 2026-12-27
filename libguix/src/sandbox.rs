@@ -23,7 +23,9 @@ pub struct SandboxPolicy {
     pub audio: bool,
     pub camera: bool,
     pub user_namespaces: bool,
+    pub ssh_agent: bool,
     pub file_arguments: bool,
+    pub working_directory: bool,
     /// xdg-dbus-proxy filter options, verbatim.
     pub dbus_rules: Vec<String>,
     /// Unrecognised keys and known keys with a wrongly shaped value, as
@@ -86,7 +88,9 @@ impl SandboxPolicy {
                 "audio?" => set_bool(&mut p.audio, val),
                 "camera?" => set_bool(&mut p.camera, val),
                 "user-namespaces?" => set_bool(&mut p.user_namespaces, val),
+                "ssh-agent?" => set_bool(&mut p.ssh_agent, val),
                 "file-arguments?" => set_bool(&mut p.file_arguments, val),
+                "working-directory?" => set_bool(&mut p.working_directory, val),
                 _ => false,
             };
             if !ok {
@@ -165,6 +169,19 @@ mod tests {
         let p = SandboxInfo::from_file_text(text).expect("parses").policy;
         assert!(p.network);
         assert_eq!(p.unknown, vec![("printing?".to_owned(), "#t".to_owned())]);
+    }
+
+    #[test]
+    fn false_ssh_agent_and_working_directory_are_not_unknown() {
+        let text = r#"((base . "x") (output . "out") (policy (ssh-agent? . #f) (working-directory? . #f)))"#;
+        let p = SandboxInfo::from_file_text(text).expect("parses").policy;
+        assert!(!p.ssh_agent && !p.working_directory);
+        assert_eq!(p.unknown, Vec::<(String, String)>::new());
+
+        let p = SandboxInfo::from_file_text(&text.replace("#f", "#t"))
+            .expect("parses")
+            .policy;
+        assert!(p.ssh_agent && p.working_directory);
     }
 
     #[test]

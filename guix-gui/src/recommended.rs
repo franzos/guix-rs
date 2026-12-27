@@ -70,7 +70,6 @@ const CHANNEL_REQUIREMENTS: &[(&str, &[&str])] = &[
     ("halloy", &["pantherx"]),
     ("qalculate-gtk", &["pantherx"]),
     ("tidal-hifi", &["pantherx"]),
-    ("discord", &["pantherx"]),
     ("syncthingtray", &["pantherx"]),
 ];
 
@@ -248,11 +247,6 @@ pub const RECOMMENDED: &[RecommendedApp] = &[
         blurb: "Universal document viewer for PDFs, ePubs, comics, and more.",
     },
     RecommendedApp {
-        name: "foliate",
-        category: Category::Office,
-        blurb: "Polished ebook reader with annotations and dictionary lookup.",
-    },
-    RecommendedApp {
         name: "rnote",
         category: Category::Office,
         blurb: "Hand-drawn note taking and PDF annotation built for stylus input.",
@@ -331,11 +325,6 @@ pub const RECOMMENDED: &[RecommendedApp] = &[
         blurb: "Self-hostable remote desktop — an open alternative to TeamViewer.",
     },
     RecommendedApp {
-        name: "discord",
-        category: Category::Internet,
-        blurb: "Voice, video, and text chat platform popular with gaming and dev communities.",
-    },
-    RecommendedApp {
         name: "syncthingtray",
         category: Category::Internet,
         blurb: "System-tray GUI for Syncthing — status, controls, and notifications at a glance.",
@@ -352,7 +341,7 @@ pub const RECOMMENDED: &[RecommendedApp] = &[
         blurb: "Cart-racing game starring the Linux mascot and friends.",
     },
     RecommendedApp {
-        name: "minetest",
+        name: "luanti",
         category: Category::Game,
         blurb: "Open-source voxel sandbox in the vein of Minecraft.",
     },
@@ -399,6 +388,16 @@ mod tests {
                 app.name
             );
         }
+    }
+
+    #[test]
+    fn dead_tiles_are_gone() {
+        let listed = |name| RECOMMENDED.iter().any(|app| app.name == name);
+        for name in ["discord", "foliate", "minetest"] {
+            assert!(!listed(name), "{name}");
+            assert!(required_channels(name).is_empty(), "{name}");
+        }
+        assert!(listed("luanti"));
     }
 
     #[test]

@@ -166,6 +166,24 @@ updates-last-pulled-root = Zuletzt geholt (root): { $age }.
 updates-last-pulled-root-never = Zuletzt geholt (root): nie.
 updates-last-reconfigured = Zuletzt neu konfiguriert: { $age }.
 updates-last-reconfigured-never = Zuletzt neu konfiguriert: nie (kein Guix-System-Host?).
+age-just-now = gerade eben
+age-minutes = { $count ->
+    [one] vor { $count } Minute
+   *[other] vor { $count } Minuten
+}
+age-hours = { $count ->
+    [one] vor { $count } Stunde
+   *[other] vor { $count } Stunden
+}
+age-days = { $count ->
+    [one] vor { $count } Tag
+   *[other] vor { $count } Tagen
+}
+age-months = { $count ->
+    [one] vor { $count } Monat
+   *[other] vor { $count } Monaten
+}
+age-over-year = vor über einem Jahr
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = Administratoraktion erforderlich
@@ -201,11 +219,11 @@ progress-running = Läuft ({ $count }):
 progress-counts = { $built }/{ $started } gebaut, { $dl_done }/{ $dl_started } heruntergeladen ({ $mb } MB)
 progress-counts-started = { $started } Builds gestartet
 progress-started-builds = Gestartete Builds ({ $count }):
-progress-build-line = { "  - " }{ $name } [building]
+progress-build-line = { "  - " }{ $name } [wird gebaut]
 progress-build-item = { "  - " }{ $status ->
-    [done] { $name } [done]
-    [failed] { $name } [FAILED]
-   *[other] { $name } [building]
+    [done] { $name } [fertig]
+    [failed] { $name } [FEHLGESCHLAGEN]
+   *[other] { $name } [wird gebaut]
 }
 progress-finished = Abgeschlossen ({ $done } fertig, { $failed } fehlgeschlagen):
 progress-and-more = ... und { $count } weitere
@@ -405,7 +423,9 @@ sandbox-perm-audio = Audio: Wiedergabe und Mikrofon
 sandbox-perm-camera = Kamera
 sandbox-perm-gpu = Grafikbeschleunigung (GPU)
 sandbox-perm-user-namespaces = User-Namespaces (die App baut ihre eigene innere Sandbox)
+sandbox-perm-ssh-agent = SSH-Agent (kann sich mit deinen Schlüsseln anmelden)
 sandbox-perm-file-args = Auf der Kommandozeile übergebene Dateien (nur lesen)
+sandbox-perm-working-directory = Der Ordner, aus dem sie gestartet wird (lesen und schreiben)
 sandbox-perm-read-folders = Darf lesen
 sandbox-perm-write-folders = Darf lesen und schreiben
 sandbox-perm-display-wayland = Anzeige: Wayland

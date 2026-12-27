@@ -169,6 +169,24 @@ updates-last-pulled-root = Último pull (root): { $age }.
 updates-last-pulled-root-never = Último pull (root): nunca.
 updates-last-reconfigured = Última reconfiguração: { $age }.
 updates-last-reconfigured-never = Última reconfiguração: nunca (não é um host Guix System?).
+age-just-now = agora mesmo
+age-minutes = { $count ->
+    [one] há { $count } minuto
+   *[other] há { $count } minutos
+}
+age-hours = { $count ->
+    [one] há { $count } hora
+   *[other] há { $count } horas
+}
+age-days = { $count ->
+    [one] há { $count } dia
+   *[other] há { $count } dias
+}
+age-months = { $count ->
+    [one] há { $count } mês
+   *[other] há { $count } meses
+}
+age-over-year = há mais de um ano
 
 # -- updates: privileged help card --
 updates-privileged-help-heading = Ação de administrador necessária
@@ -204,11 +222,11 @@ progress-running = Executando ({ $count }):
 progress-counts = { $built }/{ $started } compilados, { $dl_done }/{ $dl_started } baixados ({ $mb } MB)
 progress-counts-started = { $started } compilações iniciadas
 progress-started-builds = Compilações iniciadas ({ $count }):
-progress-build-line = { "  - " }{ $name } [building]
+progress-build-line = { "  - " }{ $name } [compilando]
 progress-build-item = { "  - " }{ $status ->
-    [done] { $name } [done]
-    [failed] { $name } [FAILED]
-   *[other] { $name } [building]
+    [done] { $name } [concluído]
+    [failed] { $name } [FALHOU]
+   *[other] { $name } [compilando]
 }
 progress-finished = Finalizado ({ $done } concluídos, { $failed } com falha):
 progress-and-more = ... e mais { $count }
@@ -408,7 +426,9 @@ sandbox-perm-audio = Áudio: reprodução e microfone
 sandbox-perm-camera = Câmera
 sandbox-perm-gpu = Aceleração gráfica (GPU)
 sandbox-perm-user-namespaces = Namespaces de usuário (o app cria o próprio sandbox interno)
+sandbox-perm-ssh-agent = Agente SSH (pode entrar com suas chaves)
 sandbox-perm-file-args = Arquivos passados na linha de comando (somente leitura)
+sandbox-perm-working-directory = A pasta de onde é iniciado (leitura e gravação)
 sandbox-perm-read-folders = Pode ler
 sandbox-perm-write-folders = Pode ler e gravar
 sandbox-perm-display-wayland = Tela: Wayland

@@ -94,6 +94,8 @@ pub fn requested_languages(override_tag: Option<&str>) -> Vec<LanguageIdentifier
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
@@ -165,15 +167,65 @@ mod tests {
         out
     }
 
+    fn locale_loader(loc: &LanguageIdentifier) -> FluentLanguageLoader {
+        let l = fluent_language_loader!();
+        l.load_languages(&Localizations, std::slice::from_ref(loc))
+            .unwrap_or_else(|e| panic!("{loc}: failed to parse/load: {e}"));
+        l.set_use_isolating(false);
+        l
+    }
+
+    #[test]
+    fn build_states_are_translated() {
+        for loc in available_locales() {
+            let l = locale_loader(&loc);
+            let english = loc.language.as_str() == "en";
+            let line = l.get_args("progress-build-line", HashMap::from([("name", "foo")]));
+            assert!(line.contains("foo"), "{loc}: {line}");
+            assert_eq!(line.contains("[building]"), english, "{loc}: {line}");
+            for (status, label) in [
+                ("done", "[done]"),
+                ("failed", "[FAILED]"),
+                ("building", "[building]"),
+            ] {
+                let item = l.get_args(
+                    "progress-build-item",
+                    HashMap::from([("name", "foo"), ("status", status)]),
+                );
+                assert!(item.contains("foo"), "{loc}: {item}");
+                assert_eq!(item.contains(label), english, "{loc}: {item}");
+            }
+        }
+    }
+
+    #[test]
+    fn ages_are_translated() {
+        for loc in available_locales() {
+            let l = locale_loader(&loc);
+            for key in ["age-just-now", "age-over-year"] {
+                assert!(l.has(key), "{loc}: {key}");
+            }
+            for key in ["age-minutes", "age-hours", "age-days", "age-months"] {
+                for count in [1, 3] {
+                    let age = l.get_args(key, HashMap::from([("count", count)]));
+                    assert!(age.contains(&count.to_string()), "{loc}: {key}: {age}");
+                    assert_eq!(
+                        age.ends_with(" ago"),
+                        loc.language.as_str() == "en",
+                        "{loc}: {age}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_locale_loads_and_matches_en_keys_and_vars() {
         let en_ids = message_ids(&file_src("en"));
         let en_vars = var_refs(&file_src("en"));
         for loc in available_locales() {
             let tag = loc.to_string();
-            let l = fluent_language_loader!();
-            l.load_languages(&Localizations, std::slice::from_ref(&loc))
-                .unwrap_or_else(|e| panic!("{tag}: failed to parse/load: {e}"));
+            let _ = locale_loader(&loc);
             let src = file_src(&tag);
             assert_eq!(
                 message_ids(&src),

@@ -169,7 +169,9 @@ pub enum PermKind {
     Gpu,
     Display(Display),
     UserNamespaces,
+    SshAgent,
     FileArguments,
+    WorkingDirectory,
     ReadFolders,
     WriteFolders,
     Dbus(DbusLabel),
@@ -210,8 +212,14 @@ pub fn permission_lines(policy: &SandboxPolicy, session: SessionType) -> Vec<Per
     if policy.user_namespaces {
         lines.push(PermLine::bare(PermKind::UserNamespaces));
     }
+    if policy.ssh_agent {
+        lines.push(PermLine::bare(PermKind::SshAgent));
+    }
     if policy.file_arguments {
         lines.push(PermLine::bare(PermKind::FileArguments));
+    }
+    if policy.working_directory {
+        lines.push(PermLine::bare(PermKind::WorkingDirectory));
     }
     for (paths, kind) in [
         (&policy.read_only_paths, PermKind::ReadFolders),
@@ -283,7 +291,9 @@ fn perm_label(kind: PermKind) -> String {
         PermKind::Display(Display::Wayland) => crate::t!("sandbox-perm-display-wayland"),
         PermKind::Display(Display::X11) => crate::t!("sandbox-perm-display-x11"),
         PermKind::UserNamespaces => crate::t!("sandbox-perm-user-namespaces"),
+        PermKind::SshAgent => crate::t!("sandbox-perm-ssh-agent"),
         PermKind::FileArguments => crate::t!("sandbox-perm-file-args"),
+        PermKind::WorkingDirectory => crate::t!("sandbox-perm-working-directory"),
         PermKind::ReadFolders => crate::t!("sandbox-perm-read-folders"),
         PermKind::WriteFolders => crate::t!("sandbox-perm-write-folders"),
         PermKind::Dbus(DbusLabel::Notifications) => crate::t!("sandbox-dbus-notifications"),
@@ -610,6 +620,26 @@ mod tests {
     }
 
     #[test]
+    fn ssh_agent_line_only_when_granted() {
+        for granted in [false, true] {
+            let policy = SandboxPolicy {
+                network: true,
+                ssh_agent: granted,
+                working_directory: granted,
+                ..SandboxPolicy::default()
+            };
+            let lines = permission_lines(&policy, SessionType::Other);
+            for kind in [PermKind::SshAgent, PermKind::WorkingDirectory] {
+                assert_eq!(
+                    lines.contains(&PermLine::bare(kind)),
+                    granted,
+                    "{kind:?}, granted: {granted}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn permission_lines_order() {
         let policy = SandboxPolicy {
             read_only_paths: strings(&[".cache/fontconfig"]),
@@ -621,7 +651,9 @@ mod tests {
             audio: true,
             camera: true,
             user_namespaces: true,
+            ssh_agent: true,
             file_arguments: true,
+            working_directory: true,
             dbus_rules: concat(&[settings_rules(), transmission_rules()]),
             unknown: vec![("printing?".to_owned(), "#t".to_owned())],
         };
@@ -638,7 +670,9 @@ mod tests {
                 PermKind::Gpu,
                 PermKind::Display(Display::Wayland),
                 PermKind::UserNamespaces,
+                PermKind::SshAgent,
                 PermKind::FileArguments,
+                PermKind::WorkingDirectory,
                 PermKind::ReadFolders,
                 PermKind::WriteFolders,
                 PermKind::Dbus(DbusLabel::Notifications),
