@@ -79,28 +79,6 @@ impl Channel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn without_commit_clears_only_the_commit() {
-        let ch = Channel {
-            name: "pantherx".into(),
-            url: "https://codeberg.org/gofranz/panther.git".into(),
-            branch: Some("master".into()),
-            commit: Some("deadbeef".into()),
-            introduction_commit: Some("54b4".into()),
-            introduction_fingerprint: Some("A36A".into()),
-        };
-        let stripped = ch.clone().without_commit();
-        assert_eq!(stripped.commit, None);
-        assert_eq!(stripped.branch, ch.branch);
-        assert_eq!(stripped.introduction_commit, ch.introduction_commit);
-        assert_eq!(stripped.name, ch.name);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProgressStream {
@@ -197,4 +175,26 @@ pub enum ProgressEvent {
         code: i32,
         duration_secs: f64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_commit_clears_only_the_commit() {
+        let ch = Channel {
+            name: "pantherx".into(),
+            url: "https://codeberg.org/gofranz/panther.git".into(),
+            branch: Some("master".into()),
+            commit: Some("deadbeef".into()),
+            introduction_commit: Some("54b4".into()),
+            introduction_fingerprint: Some("A36A".into()),
+        };
+        let stripped = ch.clone().without_commit();
+        assert_eq!(stripped.commit, None);
+        assert_eq!(stripped.branch, ch.branch);
+        assert_eq!(stripped.introduction_commit, ch.introduction_commit);
+        assert_eq!(stripped.name, ch.name);
+    }
 }
