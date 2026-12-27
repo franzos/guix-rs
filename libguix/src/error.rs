@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::types::KnownBug;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum GuixError {
     #[error("failed to spawn guix subprocess: {0}")]
     Spawn(#[source] io::Error),
@@ -69,6 +70,7 @@ pub enum GuixError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PolkitFailure {
     AuthFailed,
     NotAuthorized,

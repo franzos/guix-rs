@@ -7,6 +7,7 @@ use crate::types::Channel;
 /// so the user's stylistic choice (enumerate everything vs layer on top of
 /// `%default-channels`) survives a round-trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChannelsList {
     /// `(list (channel …) …)` — every channel enumerated explicitly.
     Explicit(Vec<Channel>),

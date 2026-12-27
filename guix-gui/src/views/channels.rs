@@ -325,9 +325,11 @@ fn rollback_offer_card<'a>(app: &'a App) -> Option<Element<'a, Message>> {
         .style(styles::btn_ghost)
         .on_press(Message::ChannelsRollbackDismissed);
 
-    let title_label = match offer.bug {
-        Some(KnownBug::ChannelShadow74396) => crate::t!("channels-pull-failed-shadow"),
-        None => crate::t!("channels-pull-failed"),
+    let (title_label, bug_url) = match offer.bug {
+        Some(bug @ KnownBug::ChannelShadow74396) => {
+            (crate::t!("channels-pull-failed-shadow"), Some(bug.url()))
+        }
+        _ => (crate::t!("channels-pull-failed"), None),
     };
 
     let mut body_col: iced::widget::Column<'_, Message> = Column::new().spacing(4);
@@ -353,8 +355,7 @@ fn rollback_offer_card<'a>(app: &'a App) -> Option<Element<'a, Message>> {
     // When a known bug is named, surface the canonical issue link
     // beneath the explanatory text. Read-only — clickable via the same
     // `OpenUrl` plumbing the package homepage CTA uses.
-    if let Some(bug) = offer.bug {
-        let url = bug.url();
+    if let Some(url) = bug_url {
         let link = button(text(url).size(11).color(styles::PRIMARY))
             .padding(0)
             .style(styles::btn_ghost)

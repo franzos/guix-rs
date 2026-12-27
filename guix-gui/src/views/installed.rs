@@ -103,24 +103,18 @@ fn truncate_path_left(s: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
     #[test]
     fn sandboxed_entry_is_titled_by_base() {
-        let mut p = InstalledPackage {
-            name: "transmission-sandboxed".into(),
-            version: "4.1.4".into(),
-            output: "out".into(),
-            store_path: "/gnu/store/x".into(),
-            sandbox: None,
-        };
+        let mut p = InstalledPackage::default();
+        p.name = "transmission-sandboxed".into();
         assert_eq!(installed_title(&p), "transmission-sandboxed");
-        p.sandbox = Some(libguix::SandboxInfo {
-            base: "transmission".into(),
-            output: "gui".into(),
-            policy: libguix::SandboxPolicy::default(),
-        });
+        let mut info = libguix::SandboxInfo::default();
+        info.base = "transmission".into();
+        p.sandbox = Some(info);
         assert_eq!(installed_title(&p), "transmission");
     }
 

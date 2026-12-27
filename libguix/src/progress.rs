@@ -42,6 +42,7 @@ pub enum BuildStatus {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BuildEntry {
     pub drv: String,
     pub pretty_name: String,
@@ -49,6 +50,7 @@ pub struct BuildEntry {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DownloadEntry {
     pub item: String,
     pub pretty_name: String,
@@ -70,6 +72,7 @@ pub enum Failure {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Summary {
     pub stage: Stage,
     pub builds: IndexMap<String, BuildEntry>,

@@ -16,6 +16,7 @@ pub const DEFAULT_PROVENANCE_CHANNELS: &str = "/run/current-system/channels.scm"
 /// Which source supplied the baseline. `Etc` means deleting the user file
 /// self-heals to `/etc`; `Provenance`/`Defaults` mean it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BaselineSource {
     Etc,
     Provenance,
@@ -27,6 +28,7 @@ pub enum BaselineSource {
 /// Provenance channels have their commit pins stripped so they track
 /// their branch once materialized into a user file.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SystemBaseline {
     pub channels: Vec<Channel>,
     pub source: BaselineSource,

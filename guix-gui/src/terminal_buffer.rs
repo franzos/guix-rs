@@ -120,6 +120,7 @@ fn format_event(e: &ProgressEvent) -> String {
         } => {
             format!("exit {code} after {duration_secs:.2}s")
         }
+        other => format!("{other:?}"),
     }
 }
 

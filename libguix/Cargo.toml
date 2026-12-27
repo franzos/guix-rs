@@ -18,8 +18,6 @@ default = ["tracing"]
 live-tests = []
 # Emit `tracing` events from the repl actor and command helpers.
 tracing = ["dep:tracing"]
-# Reserved for M4: a `blocking` wrapper API. Currently gates nothing.
-blocking = []
 
 [dependencies]
 thiserror = "2"

@@ -309,6 +309,7 @@ fn perm_label(kind: PermKind) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use std::path::PathBuf;
 
@@ -507,17 +508,18 @@ mod tests {
     }
 
     fn pkg(name: &str, sandbox_base: Option<&str>) -> InstalledPackage {
-        InstalledPackage {
-            name: name.to_owned(),
-            version: "1.0".to_owned(),
-            output: "out".to_owned(),
-            store_path: PathBuf::from("/gnu/store/x"),
-            sandbox: sandbox_base.map(|b| SandboxInfo {
-                base: b.to_owned(),
-                output: "out".to_owned(),
-                policy: SandboxPolicy::default(),
-            }),
-        }
+        let mut p = InstalledPackage::default();
+        p.name = name.to_owned();
+        p.version = "1.0".to_owned();
+        p.output = "out".to_owned();
+        p.store_path = PathBuf::from("/gnu/store/x");
+        p.sandbox = sandbox_base.map(|b| {
+            let mut info = SandboxInfo::default();
+            info.base = b.to_owned();
+            info.output = "out".to_owned();
+            info
+        });
+        p
     }
 
     #[test]
@@ -584,11 +586,9 @@ mod tests {
             (SessionType::Other, false, false, None),
         ];
         for (session, wayland, x11, expected) in cases {
-            let policy = SandboxPolicy {
-                wayland,
-                x11,
-                ..SandboxPolicy::default()
-            };
+            let mut policy = SandboxPolicy::default();
+            policy.wayland = wayland;
+            policy.x11 = x11;
             assert_eq!(
                 display_line(&policy, session),
                 expected,
@@ -605,10 +605,8 @@ mod tests {
 
     #[test]
     fn permission_lines_unknown_only_is_not_nothing() {
-        let policy = SandboxPolicy {
-            unknown: vec![("printing?".to_owned(), "#t".to_owned())],
-            ..SandboxPolicy::default()
-        };
+        let mut policy = SandboxPolicy::default();
+        policy.unknown = vec![("printing?".to_owned(), "#t".to_owned())];
         let lines = permission_lines(&policy, SessionType::Other);
         assert_eq!(
             lines,
@@ -622,12 +620,10 @@ mod tests {
     #[test]
     fn ssh_agent_line_only_when_granted() {
         for granted in [false, true] {
-            let policy = SandboxPolicy {
-                network: true,
-                ssh_agent: granted,
-                working_directory: granted,
-                ..SandboxPolicy::default()
-            };
+            let mut policy = SandboxPolicy::default();
+            policy.network = true;
+            policy.ssh_agent = granted;
+            policy.working_directory = granted;
             let lines = permission_lines(&policy, SessionType::Other);
             for kind in [PermKind::SshAgent, PermKind::WorkingDirectory] {
                 assert_eq!(
@@ -641,22 +637,21 @@ mod tests {
 
     #[test]
     fn permission_lines_order() {
-        let policy = SandboxPolicy {
-            read_only_paths: strings(&[".cache/fontconfig"]),
-            writable_paths: strings(&[".config/transmission", "Downloads"]),
-            network: true,
-            wayland: true,
-            x11: true,
-            gpu: true,
-            audio: true,
-            camera: true,
-            user_namespaces: true,
-            ssh_agent: true,
-            file_arguments: true,
-            working_directory: true,
-            dbus_rules: concat(&[settings_rules(), transmission_rules()]),
-            unknown: vec![("printing?".to_owned(), "#t".to_owned())],
-        };
+        let mut policy = SandboxPolicy::default();
+        policy.read_only_paths = strings(&[".cache/fontconfig"]);
+        policy.writable_paths = strings(&[".config/transmission", "Downloads"]);
+        policy.network = true;
+        policy.wayland = true;
+        policy.x11 = true;
+        policy.gpu = true;
+        policy.audio = true;
+        policy.camera = true;
+        policy.user_namespaces = true;
+        policy.ssh_agent = true;
+        policy.file_arguments = true;
+        policy.working_directory = true;
+        policy.dbus_rules = concat(&[settings_rules(), transmission_rules()]);
+        policy.unknown = vec![("printing?".to_owned(), "#t".to_owned())];
         let kinds: Vec<PermKind> = permission_lines(&policy, SessionType::Wayland)
             .into_iter()
             .map(|l| l.kind)

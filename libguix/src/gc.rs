@@ -23,7 +23,7 @@ impl GcOps {
         if let Some(free) = opts.free_space {
             args.push(format!("-F{}", free.as_bytes()));
         }
-        if let Some(d) = opts.delete_unused_after {
+        if let Some(d) = opts.delete_generations_older_than {
             args.push(format!("--delete-generations={}s", d.as_secs()));
         }
         if opts.verify {
@@ -60,6 +60,10 @@ impl ByteSize {
 #[derive(Debug, Clone, Default)]
 pub struct GcOptions {
     pub free_space: Option<ByteSize>,
-    pub delete_unused_after: Option<Duration>,
+    /// Deletes older generations of all the user's profiles, never a
+    /// current one. As root: those of every user and of the system.
+    pub delete_generations_older_than: Option<Duration>,
+    /// Only checks the store's integrity. Overrides the other options: nothing
+    /// is deleted.
     pub verify: bool,
 }

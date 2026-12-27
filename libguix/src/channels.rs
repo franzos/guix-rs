@@ -20,6 +20,7 @@ use crate::types::Channel;
 /// The error surface for channels ops — distinct from `GuixError` so the
 /// GUI can render structured parse errors with line/column.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ChannelsError {
     #[error("parse error{}: {message}", line_col_suffix(*line, *column))]
     ParseError {
@@ -94,6 +95,7 @@ fn parse_error(e: GuixError) -> ChannelsError {
 /// In-memory view of `channels.scm` plus the data we need to decide
 /// whether the file is safe to overwrite.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ChannelsFile {
     pub path: PathBuf,
     pub list: ChannelsList,
@@ -434,6 +436,7 @@ impl ChannelsFile {
 /// The narrow op vocabulary the Scheme dispatcher pattern-matches on.
 /// See `channel_ops.scm`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ChannelOp {
     AddChannel(Channel),
     RemoveChannelByName(String),

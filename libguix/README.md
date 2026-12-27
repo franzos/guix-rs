@@ -145,7 +145,6 @@ Under the default `Privilege::Pkexec`, the privileged paths (`SystemOps::reconfi
 |---------|---------|--------------|
 | `tracing` | yes | Emit `tracing` events from the REPL actor and command helpers. |
 | `live-tests` | no | Enables tests that shell out to a real `guix` on the host. |
-| `blocking` | no | Reserved for a future blocking wrapper API. |
 
 Embedding in a minimal-closure consumer? Set `default-features = false` to drop the `tracing` dependency. The only async runtime requirements in your own scope are `tokio` and `tokio-stream`.
 

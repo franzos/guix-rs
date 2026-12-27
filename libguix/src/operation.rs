@@ -65,7 +65,7 @@ impl Operation {
         &mut self.events
     }
 
-    /// Dropping the `Operation` after taking still fires cancel via [`DropGuard`].
+    /// Dropping the `Operation` after taking still fires cancel via its drop guard.
     pub fn take_cancel(&mut self) -> Option<CancelHandle> {
         self.cancel.take()
     }

@@ -11,6 +11,7 @@ use tokio::process::Command;
 
 /// How a privileged `guix` op acquires root.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Privilege {
     /// Elevate via `pkexec` — needs polkit and a running auth agent. The
     /// desktop default. Cancellation can't signal the root child (see

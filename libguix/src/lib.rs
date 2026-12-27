@@ -84,7 +84,7 @@ pub use archive::ArchiveOps;
 pub use build::{BuildBuilder, BuildOps};
 pub use channels::{validate_channel, ChannelOp, ChannelsError, ChannelsFile};
 pub use describe::DescribeOps;
-pub use discover::{Discovered, MIN_GUIX_VERSION_DATE};
+pub use discover::MIN_GUIX_VERSION_DATE;
 pub use error::{GuixError, PolkitFailure};
 pub use gc::{ByteSize, GcOps, GcOptions};
 pub use installed::{InstalledOps, UNKNOWN_BUCKET};

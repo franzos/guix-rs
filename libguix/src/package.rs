@@ -15,7 +15,8 @@ use crate::Guix;
 /// chain overflows the tokio worker stack. See NOTES.md.
 pub const DEFAULT_SEARCH_LIMIT: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct SearchFastResult {
     pub results: Vec<PackageSummary>,
     pub truncated: bool,

@@ -2430,6 +2430,7 @@ pub(crate) fn build_search_error(details: String) -> SearchError {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 pub(crate) mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
@@ -2710,11 +2711,7 @@ pub(crate) mod tests {
 
         let stale = Message::SearchCompleted {
             seq: 3,
-            result: Ok(Carrier::new(SearchFastResult {
-                results: Vec::new(),
-                truncated: false,
-                limit: 0,
-            })),
+            result: Ok(Carrier::new(SearchFastResult::default())),
         };
         let _ = app.update(stale);
 
@@ -2738,24 +2735,23 @@ pub(crate) mod tests {
     #[test]
     fn pending_select_picks_the_newest_version() {
         use crate::views::search::tests::summary;
-        let row = |name: &str, version: &str| PackageSummary {
-            version: version.to_owned(),
-            ..summary(name, None, "out")
+        let row = |name: &str, version: &str| {
+            let mut row = summary(name, None, "out");
+            row.version = version.to_owned();
+            row
         };
         for versions in [["9.5.0", "11.5.0"], ["11.5.0", "9.5.0"]] {
             let mut app = test_app();
             app.search.pending_select = Some("wine".into());
+            let mut found = SearchFastResult::default();
+            found.results = vec![
+                row("wine-staging", "12.0"),
+                row("wine", versions[0]),
+                row("wine", versions[1]),
+            ];
             let _ = app.update(Message::SearchCompleted {
                 seq: app.search.query_seq,
-                result: Ok(Carrier::new(SearchFastResult {
-                    results: vec![
-                        row("wine-staging", "12.0"),
-                        row("wine", versions[0]),
-                        row("wine", versions[1]),
-                    ],
-                    truncated: false,
-                    limit: 10,
-                })),
+                result: Ok(Carrier::new(found)),
             });
             let picked = &app.search.results[app.search.selected.expect("selected")];
             assert_eq!(
@@ -2771,10 +2767,9 @@ pub(crate) mod tests {
         let mut app = test_app();
         app.guix = Some(missing_guix());
         app.active_tab = Tab::Search;
-        app.search.results = vec![PackageSummary {
-            version: "9.5.0".to_owned(),
-            ..summary("wine", None, "out")
-        }];
+        let mut row = summary("wine", None, "out");
+        row.version = "9.5.0".to_owned();
+        app.search.results = vec![row];
         assert!(rendered_text(&app).await.contains("9.5.0"));
     }
 
@@ -2793,11 +2788,7 @@ pub(crate) mod tests {
 
         let _ = app.update(Message::SearchCompleted {
             seq: app.search.query_seq,
-            result: Ok(Carrier::new(SearchFastResult {
-                results: Vec::new(),
-                truncated: false,
-                limit: 0,
-            })),
+            result: Ok(Carrier::new(SearchFastResult::default())),
         });
         assert!(app.warmup_done);
     }
@@ -3346,13 +3337,12 @@ pub(crate) mod tests {
     // --- Phase 3b — Remove warning dialog branch -----------------------
 
     fn one_pkg(name: &str) -> InstalledPackage {
-        InstalledPackage {
-            name: name.into(),
-            version: "1.0".into(),
-            output: "out".into(),
-            store_path: PathBuf::from("/gnu/store/x"),
-            sandbox: None,
-        }
+        let mut p = InstalledPackage::default();
+        p.name = name.into();
+        p.version = "1.0".into();
+        p.output = "out".into();
+        p.store_path = PathBuf::from("/gnu/store/x");
+        p
     }
 
     /// Cache `None` (loading or never fetched) → no warning dialog.
@@ -3608,11 +3598,7 @@ pub(crate) mod tests {
         let seq = app.search.query_seq;
         let _ = app.update(Message::SearchCompleted {
             seq,
-            result: Ok(Carrier::new(SearchFastResult {
-                results: Vec::new(),
-                truncated: false,
-                limit: 10,
-            })),
+            result: Ok(Carrier::new(SearchFastResult::default())),
         });
         assert_eq!(app.search.selected, None);
         assert!(!app.search.sandboxed);

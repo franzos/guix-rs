@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use crate::sandbox::{SandboxInfo, SandboxVariant};
 
 /// Empty strings rather than `Option` — these are display fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackageSummary {
     pub name: String,
     pub version: String,
@@ -18,6 +19,7 @@ pub struct PackageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackageDetail {
     pub name: String,
     pub version: String,
@@ -31,7 +33,8 @@ pub struct PackageDetail {
     pub dependencies: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InstalledPackage {
     pub name: String,
     pub version: String,
@@ -48,6 +51,7 @@ impl InstalledPackage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Generation {
     pub number: u32,
     pub date: String,
@@ -98,12 +102,14 @@ mod tests {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProgressStream {
     Stdout,
     Stderr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum KnownBug {
     /// <https://issues.guix.gnu.org/74396>.
     ChannelShadow74396,
@@ -118,6 +124,7 @@ impl KnownBug {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ProgressEvent {
     /// `redraw: true` ↔ `\r`-terminated upstream — replace, don't append.
     Line {

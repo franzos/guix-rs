@@ -385,36 +385,34 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 pub(crate) mod tests {
     use std::path::PathBuf;
 
-    use libguix::{SandboxPolicy, SandboxVariant};
+    use libguix::SandboxVariant;
 
     use super::*;
 
     fn info(base: &str, output: &str) -> SandboxInfo {
-        SandboxInfo {
-            base: base.to_owned(),
-            output: output.to_owned(),
-            policy: SandboxPolicy::default(),
-        }
+        let mut info = SandboxInfo::default();
+        info.base = base.to_owned();
+        info.output = output.to_owned();
+        info
     }
 
     /// `output` is the wrapped output of `name` when `variant` is set.
     pub(crate) fn summary(name: &str, variant: Option<&str>, output: &str) -> PackageSummary {
-        PackageSummary {
-            name: name.to_owned(),
-            version: "1.0".to_owned(),
-            synopsis: String::new(),
-            description: String::new(),
-            homepage: String::new(),
-            license: String::new(),
-            outputs: vec![output.to_owned()],
-            sandbox: variant.map(|v| SandboxVariant {
-                name: v.to_owned(),
-                info: info(name, output),
-            }),
-        }
+        let mut row = PackageSummary::default();
+        row.name = name.to_owned();
+        row.version = "1.0".to_owned();
+        row.outputs = vec![output.to_owned()];
+        row.sandbox = variant.map(|v| {
+            let mut sandbox = SandboxVariant::default();
+            sandbox.name = v.to_owned();
+            sandbox.info = info(name, output);
+            sandbox
+        });
+        row
     }
 
     pub(crate) fn installed(
@@ -422,13 +420,13 @@ pub(crate) mod tests {
         output: &str,
         sandbox: Option<(&str, &str)>,
     ) -> InstalledPackage {
-        InstalledPackage {
-            name: name.to_owned(),
-            version: "1.0".to_owned(),
-            output: output.to_owned(),
-            store_path: PathBuf::from("/gnu/store/x"),
-            sandbox: sandbox.map(|(b, o)| info(b, o)),
-        }
+        let mut p = InstalledPackage::default();
+        p.name = name.to_owned();
+        p.version = "1.0".to_owned();
+        p.output = output.to_owned();
+        p.store_path = PathBuf::from("/gnu/store/x");
+        p.sandbox = sandbox.map(|(b, o)| info(b, o));
+        p
     }
 
     #[test]

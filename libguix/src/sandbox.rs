@@ -3,7 +3,8 @@
 
 use lexpr::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SandboxInfo {
     /// Name of the wrapped package.
     pub base: String,
@@ -13,6 +14,7 @@ pub struct SandboxInfo {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SandboxPolicy {
     pub read_only_paths: Vec<String>,
     pub writable_paths: Vec<String>,
@@ -34,14 +36,15 @@ pub struct SandboxPolicy {
 }
 
 /// A sandboxed package and what it wraps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SandboxVariant {
     pub name: String,
     pub info: SandboxInfo,
 }
 
 impl SandboxInfo {
-    pub fn from_value(value: &Value) -> Option<Self> {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
         let mut base = None;
         let mut output = None;
         let mut policy = None;
