@@ -131,7 +131,7 @@ Without it, recutils field names get translated (`Description:` → `Beschreibun
 
 ### `-L` flag positioning matters for polkit
 
-The polkit action enforces `argv1=system argv2=reconfigure`. `-L` must come **after** the subcommand: `guix system reconfigure -L PATH FILE`. `build_reconfigure_args` in `system.rs` already does this; don't reorder.
+pkexec picks the action by program path and `argv1` (`system`, `pull` or `time-machine`); it ignores the `argv2` annotation. `-L` must come **after** the subcommand: `guix system reconfigure -L PATH FILE`. `build_reconfigure_args` in `system.rs` already does this; don't reorder.
 
 ### Cancel cannot stop pkexec'd operations
 

@@ -105,11 +105,11 @@ Polkit is required **only for the privileged paths** — `SystemOps::reconfigure
 
 Three custom polkit actions ship under [`polkit/`](polkit):
 
-- `org.libguix.system-reconfigure` — permits `/run/current-system/profile/bin/guix system reconfigure …`
-- `org.libguix.system-pull` — permits `/run/current-system/profile/bin/guix pull …` (updates the root catalog at `/var/guix/profiles/per-user/root/current-guix`, used by `guix` in a root shell)
-- `org.libguix.system-upgrade` — permits `/run/current-system/profile/bin/guix time-machine …` (used for `time-machine -- system reconfigure …`, which fetches the latest channels and reconfigures with them)
+- `org.libguix.system-reconfigure` — matches `/run/current-system/profile/bin/guix system …` (used for `system reconfigure` and `system init`)
+- `org.libguix.system-pull` — matches `/run/current-system/profile/bin/guix pull …` (updates the root catalog at `/var/guix/profiles/per-user/root/current-guix`, used by `guix` in a root shell)
+- `org.libguix.system-upgrade` — matches `/run/current-system/profile/bin/guix time-machine …` (used for `time-machine -- system reconfigure …`, which fetches the latest channels and reconfigures with them)
 
-All three are scoped via argv constraints so they only match the specific subcommand, and all use `auth_admin_keep` so successive calls within polkit's grace window don't re-prompt. Full rationale and install instructions are in [`polkit/README.md`](polkit/README.md).
+pkexec matches the program path and the first argument only, so `system-upgrade` covers any `guix time-machine -- …` command. All three use `auth_admin_keep`: for five minutes after you authenticate, any command from the same process that matches the action runs without another prompt. The prompt names the full command. Full rationale and install instructions are in [`polkit/README.md`](polkit/README.md).
 
 ### Authentication agent
 

@@ -1,14 +1,14 @@
 //! Updates tab — one "Update everything" action, with the per-scope
 //! fetch + apply pairs behind Advanced. See NOTES.md "The two catalogs".
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use iced::widget::{button, column, container, row, text, tooltip, Column, Space};
+use iced::widget::{button, column, container, row, scrollable, text, tooltip, Column, Space};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{App, Message, PendingReconfigure, PrivilegedHelp, PrivilegedHelpReason};
 use crate::operation_subscription::OpKind;
-use crate::settings::Tab;
+use crate::settings::{is_broad_load_path, Tab};
 use crate::styles::{self, BOLD, MONO, MUTED};
 use crate::util::{humanize_age, short_hash};
 
@@ -28,10 +28,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         sections = sections.push(system_section(app, source, busy));
     }
 
-    column![header, sections]
+    let body = column![header, sections]
         .spacing(8)
-        .height(Length::Fill)
-        .into()
+        .padding(iced::padding::right(12).bottom(8));
+    scrollable(body).height(Length::Fill).into()
 }
 
 /// Prominent, dismissible help for a privileged op that either failed to
@@ -113,6 +113,56 @@ pub fn update_all_button<'a>(busy: bool) -> Element<'a, Message> {
         .into()
 }
 
+/// What the root step of "Update everything" loads. `None` when the run
+/// has no root step.
+pub fn root_step<'a>(app: &App) -> Option<Element<'a, Message>> {
+    let config = app.settings.source_config_path.as_ref()?;
+    let load_paths = app.settings.effective_load_paths();
+    let mut col: Column<'a, Message> = column![
+        text(crate::t!("root-step-title")).size(12).color(MUTED),
+        text(crate::t!(
+            "root-step-config",
+            path = config.display().to_string()
+        ))
+        .size(12),
+    ]
+    .spacing(4);
+    for p in &load_paths {
+        col = col.push(
+            text(crate::t!(
+                "root-step-load-path",
+                path = p.display().to_string()
+            ))
+            .size(12),
+        );
+    }
+    if let Some(notes) = load_path_notes(&load_paths, app.home_dir.as_deref()) {
+        col = col.push(notes);
+    }
+    Some(col.into())
+}
+
+pub fn load_path_notes<'a>(paths: &[PathBuf], home: Option<&Path>) -> Option<Element<'a, Message>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut col: Column<'a, Message> = column![text(crate::t!("load-paths-runs-as-root"))
+        .size(12)
+        .color(MUTED)]
+    .spacing(4);
+    for p in paths.iter().filter(|p| is_broad_load_path(p, home)) {
+        col = col.push(
+            text(crate::t!(
+                "load-paths-broad-warning",
+                path = p.display().to_string()
+            ))
+            .size(12)
+            .color(styles::WARNING),
+        );
+    }
+    Some(col.into())
+}
+
 fn update_all_section<'a>(app: &'a App, busy: bool) -> Element<'a, Message> {
     let blurb = if never_updated(app) {
         crate::t!("updates-all-blurb-never")
@@ -120,13 +170,12 @@ fn update_all_section<'a>(app: &'a App, busy: bool) -> Element<'a, Message> {
         crate::t!("updates-all-blurb")
     };
     let mut body: Column<'a, Message> = column![text(blurb).size(13).color(MUTED)].spacing(10);
-    if app.settings.source_config_path.is_none() {
-        body = body.push(
-            text(crate::t!("updates-all-no-system"))
-                .size(12)
-                .color(MUTED),
-        );
-    }
+    body = body.push(root_step(app).unwrap_or_else(|| {
+        text(crate::t!("updates-all-no-system"))
+            .size(12)
+            .color(MUTED)
+            .into()
+    }));
     body = body.push(update_all_button(busy));
     section_card(crate::t!("updates-all-title"), body.into())
 }
@@ -211,7 +260,7 @@ fn system_section<'a>(app: &'a App, source: Option<&'a Path>, busy: bool) -> Ele
 
     let action_area: Element<'a, Message> =
         if let Some(pending) = app.system.pending_reconfigure.as_ref() {
-            confirm_reconfigure_card(pending).into()
+            confirm_reconfigure_card(pending, app.home_dir.as_deref()).into()
         } else {
             let apply_on_press: Option<Message> = if source.is_some() && !busy {
                 Some(Message::ReconfigureClicked)
@@ -240,7 +289,10 @@ fn system_section<'a>(app: &'a App, source: Option<&'a Path>, busy: bool) -> Ele
 /// Confirmation card for `pkexec guix system reconfigure`. Lists the
 /// config and every `-L` load path so the user authorises each
 /// root-loaded module path explicitly.
-fn confirm_reconfigure_card<'a>(pending: &'a PendingReconfigure) -> Column<'a, Message> {
+fn confirm_reconfigure_card<'a>(
+    pending: &'a PendingReconfigure,
+    home: Option<&Path>,
+) -> Column<'a, Message> {
     let header = text(crate::t!("updates-confirm-reconfigure"))
         .size(14)
         .font(BOLD);
@@ -270,6 +322,9 @@ fn confirm_reconfigure_card<'a>(pending: &'a PendingReconfigure) -> Column<'a, M
     col = col.push(lp_label);
     for p in &pending.load_paths {
         col = col.push(text(p.display().to_string()).size(12).font(styles::MONO));
+    }
+    if let Some(notes) = load_path_notes(&pending.load_paths, home) {
+        col = col.push(notes);
     }
 
     let confirm = button(text(crate::t!("updates-confirm-reconfigure-btn")).size(13))

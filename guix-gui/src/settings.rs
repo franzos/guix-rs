@@ -190,6 +190,12 @@ impl Settings {
     }
 }
 
+/// `/` or the home folder. Symlinks and `..` are not resolved.
+#[must_use]
+pub fn is_broad_load_path(path: &Path, home: Option<&Path>) -> bool {
+    path == Path::new("/") || Some(path) == home
+}
+
 /// Copy `path` to its `.bak` sibling, but never clobber an existing
 /// `.bak` — the first preserved corruption wins.
 fn save_corrupt_backup(path: &Path) {
@@ -394,6 +400,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.effective_load_paths(), vec![PathBuf::from("/srv/cfg")]);
+    }
+
+    #[test]
+    fn home_and_root_are_broad() {
+        let home = Path::new("/home/me");
+        for p in ["/", "//", "/.", "/home/me", "/home/me/", "/home/me/./"] {
+            assert!(is_broad_load_path(Path::new(p), Some(home)), "{p}");
+        }
+        for p in ["/home/me/dotfiles", "/home/me2", "/etc", "", "."] {
+            assert!(!is_broad_load_path(Path::new(p), Some(home)), "{p}");
+        }
+        assert!(is_broad_load_path(Path::new("/"), None));
+        assert!(!is_broad_load_path(home, None));
     }
 
     #[test]

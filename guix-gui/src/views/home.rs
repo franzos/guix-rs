@@ -27,12 +27,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .size(13)
             .color(TEXT)
             .width(Length::Fill);
-        let banner = row![
+        let action = row![
             note,
             super::updates::update_all_button(app.active_op.is_some())
         ]
         .spacing(12)
         .align_y(iced::Alignment::Center);
+        let mut banner = column![action].spacing(8);
+        if let Some(step) = super::updates::root_step(app) {
+            banner = banner.push(step);
+        }
         content = content.push(
             container(banner)
                 .padding(16)

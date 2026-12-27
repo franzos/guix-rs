@@ -7,22 +7,21 @@ instead of asking the user to drop into a root shell.
 ## What's here
 
 - `org.libguix.system-reconfigure.policy` — action
-  `org.libguix.system-reconfigure`. Permits
-  `/run/current-system/profile/bin/guix system reconfigure …` (argv
-  constrained to `argv1=system argv2=reconfigure`).
+  `org.libguix.system-reconfigure`. Matches
+  `/run/current-system/profile/bin/guix system …` (`argv1=system`).
+  libguix uses it for `system reconfigure` and `system init`.
   `allow_active=auth_admin_keep` so successive invocations within
   polkit's grace window don't re-prompt.
 - `org.libguix.system-pull.policy` — action
-  `org.libguix.system-pull`. Permits
-  `/run/current-system/profile/bin/guix pull …` (argv constrained to
-  `argv1=pull`). Same `auth_admin_keep` semantics. This updates the
+  `org.libguix.system-pull`. Matches
+  `/run/current-system/profile/bin/guix pull …` (`argv1=pull`). Same `auth_admin_keep` semantics. This updates the
   **root** catalog at
   `/var/guix/profiles/per-user/root/current-guix`, used by `guix` in a
   root shell.
 - `org.libguix.system-upgrade.policy` — action
-  `org.libguix.system-upgrade`. Permits
-  `/run/current-system/profile/bin/guix time-machine …` (argv
-  constrained to `argv1=time-machine`). libguix uses it for
+  `org.libguix.system-upgrade`. Matches
+  `/run/current-system/profile/bin/guix time-machine …`
+  (`argv1=time-machine`). libguix uses it for
   `time-machine -- system reconfigure …`, which fetches the latest
   channels and reconfigures with them. A plain `system reconfigure`
   through pkexec runs the system guix and only knows the package
@@ -34,10 +33,17 @@ All actions target the *system* guix at
 outside trusted paths. The system guix exists only on Guix System, so
 the actions have no effect on other distros.
 
-The argv constraints scope each action narrowly: without them polkit
-would match each action for *any* invocation of the trusted guix
-binary. With them, `system reconfigure`, `pull` and `time-machine` get
-separate grant decisions.
+pkexec picks an action by the program path and the first argument
+(`exec.path` and `exec.argv1`). It ignores `argv2` and everything after
+it, so `system-reconfigure` matches every `guix system …` command and
+`system-upgrade` matches every `guix time-machine -- …` command.
+
+With `auth_admin_keep`, polkit keeps an authorisation for five minutes,
+for the same action and the same calling process. During that time, any
+command from that process that matches the action runs as root without
+another prompt.
+
+The password prompt names the full command.
 
 ## Install
 
@@ -98,8 +104,8 @@ already, but `guix system reconfigure` and `guix pull` are normal user
 commands that happen to need root to mutate system state. Without our
 own actions, `pkexec guix …` falls back to the default
 `org.freedesktop.policykit.exec` action, which works but doesn't let us
-tune `auth_admin_keep`, write a meaningful prompt, or constrain the
-action to a specific subcommand via argv annotations.
+tune `auth_admin_keep`, write a meaningful prompt, or keep separate
+authorisations for `system`, `pull` and `time-machine`.
 
 ## Caveats
 
@@ -112,7 +118,7 @@ action to a specific subcommand via argv annotations.
 - pkexec strips most env vars. `libguix` will need to pass
   `--load-path` etc. explicitly if the user's config depends on extra
   channels.
-- The argv constraints in all three actions are matched verbatim by polkit.
+- pkexec compares `argv1` verbatim in all three actions.
   If a future libguix invocation inserts a flag *between* the guix
   binary and the subcommand (e.g.
   `guix --some-flag system reconfigure …`) the action will stop

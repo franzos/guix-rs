@@ -79,6 +79,7 @@ pub struct App {
     /// populate tile thumbnails.
     pub home_icons: HashMap<String, IconCacheEntry>,
     pub session: SessionType,
+    pub home_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +444,7 @@ impl App {
             lightbox: None,
             home_icons: HashMap::new(),
             session: SessionType::from_env_value(std::env::var("XDG_SESSION_TYPE").ok().as_deref()),
+            home_dir: directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()),
         }
     }
 
@@ -3139,6 +3141,31 @@ pub(crate) mod tests {
 
             let _ = app.update(Message::DismissOpStartError);
             assert!(!rendered_text(&app).await.contains("boom"), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_everything_shows_its_root_step() {
+        let mut app = test_app();
+        app.guix = Some(missing_guix());
+        app.home_dir = Some(PathBuf::from("/home/me"));
+        app.updates.mtimes.loaded = true;
+        for tab in [Tab::Home, Tab::Updates] {
+            app.active_tab = tab;
+            app.settings.source_config_path = None;
+            app.settings.custom_load_paths = vec![PathBuf::from("/srv/modules")];
+            assert!(!rendered_text(&app).await.contains("/srv/modules"));
+
+            app.settings.source_config_path = Some(PathBuf::from("/home/me/config.scm"));
+            let shown = rendered_text(&app).await;
+            for line in [
+                "Config: /home/me/config.scm",
+                "Load path (-L): /home/me",
+                "Load path (-L): /srv/modules",
+            ] {
+                assert!(shown.lines().any(|l| l == line), "{tab:?}: {line}");
+            }
+            assert_eq!(shown.matches("is your home folder").count(), 1, "{tab:?}");
         }
     }
 

@@ -87,7 +87,7 @@ impl SystemOps {
     }
 }
 
-/// Subcommand pair MUST stay in argv positions 1/2 — polkit binds those.
+/// `system` MUST stay in argv position 1: pkexec matches the action on it.
 fn build_reconfigure_args(config: &Path, opts: &ReconfigureOptions) -> Vec<String> {
     let mut args: Vec<String> = vec!["system".into(), "reconfigure".into()];
     for p in &opts.load_paths {
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(args, vec!["system", "reconfigure", "/etc/config.scm"]);
     }
 
-    /// Pins polkit `argv1=system argv2=reconfigure` invariant under -L flags.
+    /// Pins `system reconfigure` before any -L flags.
     #[test]
     fn reconfigure_latest_args_wrap_time_machine() {
         let cfg = PathBuf::from("/etc/system.scm");

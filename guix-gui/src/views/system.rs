@@ -135,6 +135,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
+    if let Some(notes) = super::updates::load_path_notes(
+        &app.settings.effective_load_paths(),
+        app.home_dir.as_deref(),
+    ) {
+        load_paths_inner = load_paths_inner.push(notes);
+    }
+
     let add_btn = button(text(crate::t!("system-add")).size(13))
         .padding([8, 16])
         .style(styles::btn_secondary)

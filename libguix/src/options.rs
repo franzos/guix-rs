@@ -24,7 +24,7 @@ pub enum Privilege {
 }
 
 /// Build-server and scheduler flags forwarded verbatim to `guix`. Spliced
-/// after the subcommand so polkit's `argv1`/`argv2` binding holds (see
+/// after the subcommand so pkexec's `argv1` match holds (see
 /// NOTES.md). `None`/`false` fields emit nothing — `guix` keeps its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildOptions {
