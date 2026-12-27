@@ -1599,6 +1599,7 @@ dependencies = [
  "i18n-embed 0.16.0",
  "i18n-embed-fl",
  "iced",
+ "iced_runtime",
  "libguix",
  "reqwest",
  "rust-embed",

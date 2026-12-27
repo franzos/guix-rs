@@ -42,4 +42,5 @@ rust-embed = "8"
 unic-langid = "0.9"
 
 [dev-dependencies]
+iced_runtime = "0.14"
 tempfile = "3"

@@ -50,6 +50,7 @@ pub struct App {
     pub active_op: Option<ActiveOp>,
     /// Steps still to run after the active op of an "Update everything" run.
     pub update_queue: Vec<OpKind>,
+    pub op_start_error: Option<String>,
     pub terminal: TerminalBuffer,
     pub show_log: bool,
     pub debug_events: bool,
@@ -348,6 +349,7 @@ pub enum Message {
         error: String,
     },
     DismissPrivilegedHelp,
+    DismissOpStartError,
     Progress(OpEvent),
     CancelClicked,
     DismissOverlay,
@@ -414,6 +416,7 @@ impl App {
             active_tab,
             active_op: None,
             update_queue: Vec::new(),
+            op_start_error: None,
             terminal: TerminalBuffer::default(),
             show_log,
             debug_events,
@@ -504,7 +507,7 @@ impl App {
                     Tab::Home => self.spawn_home_icons_prefetch(),
                     Tab::Search => Task::none(),
                     Tab::Installed => Task::none(),
-                    Tab::Updates => self.spawn_pull_mtimes_refresh(),
+                    Tab::Updates => Task::none(),
                     Tab::Channels => self.spawn_channels_file_load(),
                     Tab::System => self.spawn_system_load(),
                     Tab::About => Task::none(),
@@ -516,7 +519,14 @@ impl App {
                 // channel list to decide which channel-gated tiles are
                 // eligible. Cheap enough to run unconditionally.
                 let channels_task = self.spawn_channels_refresh();
-                Task::batch([warmup_task, tab_task, installed_task, channels_task])
+                let mtimes_task = self.spawn_pull_mtimes_refresh();
+                Task::batch([
+                    warmup_task,
+                    tab_task,
+                    installed_task,
+                    channels_task,
+                    mtimes_task,
+                ])
             }
             Message::DiscoveryComplete(Err(e)) => {
                 self.discovery_error = Some(e);
@@ -762,10 +772,11 @@ impl App {
             }
             Message::SourceConfigChanged(s) => {
                 self.system.source_input = s.clone();
-                self.settings.source_config_path = if s.trim().is_empty() {
+                let trimmed = s.trim();
+                self.settings.source_config_path = if trimmed.is_empty() {
                     None
                 } else {
-                    Some(PathBuf::from(s))
+                    Some(PathBuf::from(trimmed))
                 };
                 let _ = self.settings.save();
                 Task::none()
@@ -805,10 +816,11 @@ impl App {
             }
             Message::ChannelsSourcePathChanged(s) => {
                 self.system.channels_source_input = s.clone();
-                self.settings.channels_source_path = if s.trim().is_empty() {
+                let trimmed = s.trim();
+                self.settings.channels_source_path = if trimmed.is_empty() {
                     None
                 } else {
-                    Some(PathBuf::from(s))
+                    Some(PathBuf::from(trimmed))
                 };
                 let _ = self.settings.save();
                 // Force a reload on the next Channels tab visit / explicit
@@ -874,6 +886,7 @@ impl App {
             }
             Message::ChannelsRemoveConfirmed(name) => {
                 self.channels.pending_remove = None;
+                self.clear_catalog_add();
                 self.spawn_channels_apply(ChannelOp::RemoveChannelByName(name))
             }
             Message::ChannelsRestoreClicked => {
@@ -909,6 +922,7 @@ impl App {
                 match channel_result {
                     Ok(ch) => {
                         self.channels.validation_message = None;
+                        self.clear_catalog_add();
                         self.spawn_channels_apply(ChannelOp::AddChannel(ch))
                     }
                     Err(msg) => {
@@ -975,6 +989,7 @@ impl App {
             }
             Message::ChannelsApplyCompleted(Err(e)) => {
                 self.channels.saving = false;
+                self.channels.discover_pending_install = None;
                 self.channels.error = Some(e);
                 Task::none()
             }
@@ -1137,6 +1152,12 @@ impl App {
                 }
                 Task::none()
             }
+            // The running edit still needs its install pairing.
+            Message::DiscoverAddClicked(_) | Message::DiscoverAddAndInstallClicked(..)
+                if self.channels.saving =>
+            {
+                Task::none()
+            }
             Message::DiscoverAddClicked(c) => {
                 if let Some(ch) = c.take() {
                     self.channels.discover_pending_add = Some(ch);
@@ -1155,8 +1176,7 @@ impl App {
                 Task::none()
             }
             Message::DiscoverAddCancelled => {
-                self.channels.discover_pending_add = None;
-                self.channels.discover_pending_install = None;
+                self.clear_catalog_add();
                 Task::none()
             }
             Message::DiscoverAddConfirmed => {
@@ -1339,6 +1359,7 @@ impl App {
                 slot,
                 cancel,
             } => {
+                self.op_start_error = None;
                 self.terminal.clear();
                 self.show_log = self.settings.show_log_by_default;
                 self.active_op = Some(ActiveOp {
@@ -1359,16 +1380,19 @@ impl App {
                 if matches!(kind, OpKind::SystemPull | OpKind::Reconfigure) {
                     self.updates.privileged_help = Some(PrivilegedHelp {
                         kind,
-                        reason: PrivilegedHelpReason::Failed(error),
+                        reason: PrivilegedHelpReason::Failed(error.clone()),
                     });
-                } else {
-                    self.system.validation_message =
-                        Some(crate::t!("app-op-start-failed", error = error));
                 }
+                self.clear_pending_work();
+                self.op_start_error = Some(error);
                 Task::none()
             }
             Message::DismissPrivilegedHelp => {
                 self.updates.privileged_help = None;
+                Task::none()
+            }
+            Message::DismissOpStartError => {
+                self.op_start_error = None;
                 Task::none()
             }
             Message::Progress(OpEvent::Progress(batch)) => {
@@ -1525,11 +1549,12 @@ impl App {
                     self.channels.post_apply_install_prompt = None;
                     if success {
                         let mut tasks: Vec<Task<Message>> = vec![
+                            self.spawn_repl_refresh(),
                             self.spawn_channels_refresh(),
                             self.spawn_pull_mtimes_refresh(),
-                            self.spawn_repl_refresh(),
                         ];
                         if let Some(name) = pending_install {
+                            self.active_op = None;
                             tasks.push(Task::done(Message::InstallRequested(name)));
                         }
                         return Task::batch(tasks);
@@ -1549,16 +1574,12 @@ impl App {
                 }
 
                 let refresh = if refresh_after_pull {
-                    let mut tasks = vec![
-                        self.spawn_channels_refresh(),
-                        self.spawn_pull_mtimes_refresh(),
-                    ];
+                    let mut tasks = Vec::new();
                     if user_pull_succeeded {
-                        if let Some(g) = self.guix.as_mut() {
-                            g.rebind();
-                        }
                         tasks.push(self.spawn_repl_refresh());
                     }
+                    tasks.push(self.spawn_channels_refresh());
+                    tasks.push(self.spawn_pull_mtimes_refresh());
                     Task::batch(tasks)
                 } else if refresh_after_profile_change {
                     Task::batch([
@@ -1594,11 +1615,14 @@ impl App {
                             // subscription still delivers Finished when the
                             // process actually dies.
                             op.cancelling = true;
+                            // The process can still exit with 0 before the signal arrives.
+                            self.update_queue.clear();
+                            self.channels.pending_install = None;
                             return Task::perform(
                                 async move {
                                     let _ = cancel.cancel().await;
                                 },
-                                |()| Message::Progress(OpEvent::Finished),
+                                |()| Message::Tick,
                             );
                         }
                     }
@@ -1606,12 +1630,23 @@ impl App {
                 Task::none()
             }
             Message::DismissOverlay => {
-                self.update_queue.clear();
+                self.clear_pending_work();
                 self.active_op = None;
                 self.terminal.clear();
                 Task::none()
             }
         }
+    }
+
+    fn clear_catalog_add(&mut self) {
+        self.channels.discover_pending_add = None;
+        self.channels.discover_pending_install = None;
+    }
+
+    fn clear_pending_work(&mut self) {
+        self.update_queue.clear();
+        self.channels.pending_install = None;
+        self.channels.pending_pull_after_write = false;
     }
 
     fn start_reconfigure(
@@ -1671,11 +1706,14 @@ impl App {
     /// post-pull profile. Without this the long-lived actor keeps serving
     /// searches from the pre-pull `(gnu packages …)` graph, so channels
     /// added/removed by the pull only take effect after an app restart.
+    /// Call before spawning tasks that need the pulled Guix: they clone it.
     fn spawn_repl_refresh(&mut self) -> Task<Message> {
-        let Some(g) = self.guix.clone() else {
+        let Some(g) = self.guix.as_mut() else {
             return Task::none();
         };
+        g.rebind();
         g.refresh_repl();
+        let g = g.clone();
         self.warmup_done = false;
         Task::perform(
             async move {
@@ -2060,7 +2098,7 @@ impl App {
             Tab::System => system::view(self),
             Tab::About => about::view(self),
         };
-        let body = container(body)
+        let body = container(column![self.view_start_error(), body])
             .padding(24)
             .width(Length::Fill)
             .height(Length::Fill);
@@ -2077,6 +2115,28 @@ impl App {
         } else {
             main
         }
+    }
+
+    fn view_start_error(&self) -> Option<Element<'_, Message>> {
+        let error = self.op_start_error.as_ref()?;
+        let dismiss = button(text(crate::t!("common-dismiss")).size(12))
+            .padding([6, 12])
+            .style(styles::btn_ghost)
+            .on_press(Message::DismissOpStartError);
+        let banner = row![
+            text(crate::t!("app-op-start-failed", error = error.as_str()))
+                .size(13)
+                .color(styles::DANGER)
+                .width(Length::Fill),
+            dismiss,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let card = container(banner)
+            .padding(16)
+            .width(Length::Fill)
+            .style(styles::card);
+        Some(container(card).padding(iced::padding::bottom(16)).into())
     }
 
     fn view_lightbox<'a>(&'a self, bytes: &'a [u8]) -> Element<'a, Message> {
@@ -2383,6 +2443,11 @@ pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::OnceLock;
 
+    use futures_util::StreamExt;
+    use iced::Rectangle;
+    use iced_runtime::core::renderer::Headless;
+    use iced_runtime::core::widget::{Id, Operation as WidgetOperation};
+    use iced_runtime::user_interface::{Cache, UserInterface};
     use tempfile::TempDir;
 
     use super::*;
@@ -2398,6 +2463,9 @@ pub(crate) mod tests {
                 let guix = bin.join("guix");
                 std::fs::write(&guix, "#!/bin/sh\nexit 1\n").expect("write guix");
                 std::fs::set_permissions(&guix, Permissions::from_mode(0o755)).expect("chmod");
+                let sleeping = bin.join("sleeping-guix");
+                std::fs::write(&sleeping, "#!/bin/sh\nexec sleep 60\n").expect("write sleeping");
+                std::fs::set_permissions(&sleeping, Permissions::from_mode(0o755)).expect("chmod");
                 std::env::set_var("GUIX_PROFILE", dir.path());
                 dir
             })
@@ -2409,6 +2477,61 @@ pub(crate) mod tests {
         let mut settings = Settings::default();
         settings.app_metadata.enabled = false;
         App::from_settings(settings)
+    }
+
+    pub(crate) fn sleeping_op() -> Operation {
+        libguix::__test_support::guix_with_binary(fake_profile().join("bin/sleeping-guix"))
+            .package()
+            .upgrade(None)
+            .expect("spawn sleeping guix")
+    }
+
+    fn missing_guix() -> Guix {
+        libguix::__test_support::guix_with_binary(PathBuf::from("/nonexistent/guix"))
+    }
+
+    async fn messages(task: Task<Message>) -> Vec<Message> {
+        let Some(actions) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        actions
+            .filter_map(|action| {
+                std::future::ready(match action {
+                    iced_runtime::Action::Output(message) => Some(message),
+                    _ => None,
+                })
+            })
+            .collect()
+            .await
+    }
+
+    #[derive(Default)]
+    struct TextCollector(Vec<String>);
+
+    impl WidgetOperation for TextCollector {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn WidgetOperation)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    async fn rendered_text(app: &App) -> String {
+        let mut renderer =
+            iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))
+                .await
+                .expect("software renderer");
+        let mut ui = UserInterface::build(
+            app.view(),
+            iced::Size::new(1200.0, 800.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut texts = TextCollector::default();
+        ui.operate(&renderer, &mut texts);
+        texts.0.join("\n")
     }
 
     #[test]
@@ -2774,22 +2897,57 @@ pub(crate) mod tests {
         assert!(app.channels.last_message.is_none());
     }
 
-    /// Channels-tab pull succeeds with a pending install → an
-    /// `InstallRequested` is queued and the pending state clears.
-    #[test]
-    fn channels_pull_success_fires_install_when_pending() {
+    #[tokio::test]
+    async fn install_after_pull_is_not_blocked_by_the_finished_op() {
         let mut app = test_app();
+        app.guix = Some(missing_guix());
         app.channels.pending_pull_after_write = true;
         app.channels.pending_install = Some("nyxt".into());
         app.active_op = Some(finished_pull_op(Some(0), false));
-        // We can't introspect the returned `Task` directly, but we can
-        // assert the state mutations the handler is responsible for.
-        let _ = app.update(Message::Progress(OpEvent::Finished));
+
+        let sent = messages(app.update(Message::Progress(OpEvent::Finished))).await;
+
+        let installs: Vec<&str> = sent
+            .iter()
+            .filter_map(|m| match m {
+                Message::InstallRequested(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(installs, ["nyxt"]);
+        assert!(app.active_op.is_none(), "the install would be dropped");
         assert!(!app.channels.pending_pull_after_write);
-        // `pending_install` is consumed by the handler — the install
-        // message is queued via `Task::done`.
         assert!(app.channels.pending_install.is_none());
         assert!(app.channels.rollback_offer.is_none());
+    }
+
+    #[tokio::test]
+    async fn channels_pull_success_rebinds() {
+        for from_channels_tab in [true, false] {
+            let mut app = test_app();
+            app.guix = Some(missing_guix());
+            app.channels.pending_pull_after_write = from_channels_tab;
+            app.active_op = Some(finished_pull_op(Some(0), false));
+
+            let sent = messages(app.update(Message::Progress(OpEvent::Finished))).await;
+
+            assert_eq!(
+                app.guix.as_ref().expect("guix").binary(),
+                fake_profile().join("bin/guix"),
+                "from_channels_tab: {from_channels_tab}"
+            );
+            let channels_error = sent
+                .iter()
+                .find_map(|m| match m {
+                    Message::ChannelsLoaded(Err(e)) => Some(e.as_str()),
+                    _ => None,
+                })
+                .expect("ChannelsLoaded");
+            assert!(
+                !channels_error.contains("No such file"),
+                "channels came from the old guix: {channels_error}"
+            );
+        }
     }
 
     /// Channels-tab pull fails → the rollback offer is staged with the
@@ -2870,6 +3028,196 @@ pub(crate) mod tests {
         app.active_op = Some(finished_pull_op(Some(1), true));
         let _ = app.update(Message::Progress(OpEvent::Finished));
         assert!(app.channels.rollback_offer.is_none());
+    }
+
+    fn app_with_pending_work() -> App {
+        let mut app = test_app();
+        app.update_queue = vec![OpKind::Upgrade, OpKind::Reconfigure];
+        app.channels.pending_pull_after_write = true;
+        app.channels.pending_install = Some("nyxt".into());
+        app
+    }
+
+    #[test]
+    fn dismiss_overlay_clears_channel_pull_flags() {
+        let mut app = app_with_pending_work();
+        app.active_op = Some(finished_pull_op(None, false));
+        let _ = app.update(Message::DismissOverlay);
+        assert!(app.active_op.is_none());
+        assert!(app.update_queue.is_empty());
+        assert!(!app.channels.pending_pull_after_write);
+        assert!(app.channels.pending_install.is_none());
+    }
+
+    #[test]
+    fn failed_start_clears_queue_and_flags() {
+        let mut app = app_with_pending_work();
+        let _ = app.update(Message::OpStartFailed {
+            kind: OpKind::Pull,
+            error: "boom".into(),
+        });
+        assert!(app.update_queue.is_empty());
+        assert!(!app.channels.pending_pull_after_write);
+        assert!(app.channels.pending_install.is_none());
+    }
+
+    #[test]
+    fn failed_edit_drops_pending_install() {
+        let mut app = test_app();
+        app.channels.discover_pending_install = Some("steam".into());
+        let _ = app.update(Message::ChannelsApplyCompleted(Err("no".into())));
+        assert!(app.channels.discover_pending_install.is_none());
+    }
+
+    #[test]
+    fn other_edits_drop_an_unconfirmed_catalog_add() {
+        let channel = || Channel {
+            name: "nonguix".into(),
+            url: "https://gitlab.com/nonguix/nonguix".into(),
+            branch: None,
+            commit: None,
+            introduction_commit: Some("abc".into()),
+            introduction_fingerprint: Some("DEAD BEEF".into()),
+        };
+        let mut app = test_app();
+        app.channels.add_form.name = "other".into();
+        app.channels.add_form.url = "https://example.org/other".into();
+        app.channels.add_form.intro_commit = "abc".into();
+        app.channels.add_form.intro_fpr = "DEAD BEEF".into();
+        for edit in [
+            Message::ChannelsRemoveConfirmed("other".into()),
+            Message::ChannelsAddSubmitted,
+        ] {
+            let _ = app.update(Message::DiscoverAddAndInstallClicked(
+                Carrier::new(channel()),
+                "steam".into(),
+            ));
+            let _ = app.update(edit);
+            assert!(app.channels.discover_pending_add.is_none());
+            assert!(app.channels.discover_pending_install.is_none());
+        }
+
+        let _ = app.update(Message::DiscoverAddAndInstallClicked(
+            Carrier::new(channel()),
+            "steam".into(),
+        ));
+        app.channels.saving = true;
+        let _ = app.update(Message::DiscoverAddClicked(Carrier::new(channel())));
+        assert_eq!(
+            app.channels.discover_pending_install.as_deref(),
+            Some("steam")
+        );
+    }
+
+    #[tokio::test]
+    async fn start_error_shows_on_every_tab() {
+        for kind in [OpKind::Install, OpKind::SystemPull, OpKind::Reconfigure] {
+            let mut app = test_app();
+            app.guix = Some(missing_guix());
+            let _ = app.update(Message::OpStartFailed {
+                kind,
+                error: "boom".into(),
+            });
+            assert_eq!(
+                app.updates.privileged_help.as_ref().map(|h| h.kind),
+                (kind != OpKind::Install).then_some(kind)
+            );
+            app.updates.privileged_help = None;
+            for tab in [
+                Tab::Home,
+                Tab::Search,
+                Tab::Installed,
+                Tab::Updates,
+                Tab::Channels,
+                Tab::System,
+                Tab::About,
+            ] {
+                app.active_tab = tab;
+                let shown = rendered_text(&app).await;
+                assert_eq!(shown.matches("boom").count(), 1, "{kind:?} on {tab:?}");
+            }
+
+            let _ = app.update(Message::DismissOpStartError);
+            assert!(!rendered_text(&app).await.contains("boom"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn started_op_clears_the_start_error() {
+        let mut app = test_app();
+        app.op_start_error = Some("boom".into());
+        let _ = app.update(Message::OpStarted {
+            id: OpId(1),
+            kind: OpKind::Install,
+            slot: SharedOp::new_empty_for_tests(),
+            cancel: Carrier::empty(),
+        });
+        assert!(app.op_start_error.is_none());
+    }
+
+    fn app_with_running_pull(mut app: App) -> App {
+        let mut op = sleeping_op();
+        app.active_op = Some(ActiveOp {
+            cancel: op.take_cancel(),
+            op_slot: SharedOp::new(op),
+            ..finished_pull_op(None, false)
+        });
+        app
+    }
+
+    #[tokio::test]
+    async fn cancel_task_returns_tick() {
+        let mut app = app_with_running_pull(test_app());
+        let sent = messages(app.update(Message::CancelClicked)).await;
+        assert!(matches!(sent.as_slice(), [Message::Tick]), "{sent:?}");
+        let op = app.active_op.as_ref().expect("active_op");
+        assert!(op.cancelling);
+        assert!(!op.finished);
+    }
+
+    #[tokio::test]
+    async fn cancel_drops_the_steps_still_to_run() {
+        let mut app = app_with_running_pull(app_with_pending_work());
+        let _ = app.update(Message::CancelClicked);
+        // The process can exit with 0 before the signal reaches it.
+        app.active_op.as_mut().expect("active_op").final_code = Some(0);
+        let _ = app.update(Message::Progress(OpEvent::Finished));
+        assert!(app.update_queue.is_empty());
+        assert!(app.channels.pending_install.is_none());
+        assert!(app.active_op.as_ref().is_some_and(|op| op.finished));
+    }
+
+    #[test]
+    fn stored_paths_are_trimmed() {
+        let mut app = test_app();
+        let _ = app.update(Message::SourceConfigChanged(" /etc/config.scm ".into()));
+        assert_eq!(
+            app.settings.source_config_path.as_deref(),
+            Some(Path::new("/etc/config.scm"))
+        );
+        let _ = app.update(Message::ChannelsSourcePathChanged(
+            " /home/me/channels.scm\n".into(),
+        ));
+        assert_eq!(
+            app.settings.channels_source_path.as_deref(),
+            Some(Path::new("/home/me/channels.scm"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_times_load_at_startup() {
+        for tab in [Tab::Home, Tab::Updates] {
+            let mut app = test_app();
+            app.active_tab = tab;
+            let guix = libguix::__test_support::guix_with_binary(fake_profile().join("bin/guix"));
+            let boot = app.update(Message::DiscoveryComplete(Ok(Carrier::new(guix))));
+            let loads = messages(boot)
+                .await
+                .iter()
+                .filter(|m| matches!(m, Message::PullMtimesLoaded(t) if t.loaded))
+                .count();
+            assert_eq!(loads, 1, "{tab:?}");
+        }
     }
 
     /// Clicking "Add channel & install" stashes both the channel

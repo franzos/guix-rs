@@ -177,6 +177,42 @@ mod tests {
         assert_ne!(h1, h4, "different kinds produce different hashes");
     }
 
+    async fn events(slot: SharedOp) -> Vec<OpEvent> {
+        let data = SubData {
+            kind: OpKind::Upgrade,
+            id: OpId(1),
+            slot,
+        };
+        build_stream(&data).collect().await
+    }
+
+    #[tokio::test]
+    async fn cancelled_operation_ends_with_summary_then_finished() {
+        let mut op = crate::app::tests::sleeping_op();
+        let cancel = op.take_cancel().expect("cancel handle");
+        cancel.cancel().await.expect("cancel");
+        let events = events(SharedOp::new(op)).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [.., OpEvent::Progress(last), OpEvent::Finished]
+                    if matches!(last.last(), Some(ProgressEvent::ExitSummary { .. }))
+            ),
+            "{events:?}"
+        );
+        let finished = events.iter().filter(|e| matches!(e, OpEvent::Finished));
+        assert_eq!(finished.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_without_summary_still_finishes_once() {
+        let events = events(SharedOp::new_empty_for_tests()).await;
+        assert!(
+            matches!(events.as_slice(), [OpEvent::Finished]),
+            "{events:?}"
+        );
+    }
+
     #[test]
     fn op_id_is_monotonic() {
         let a = OpId::next();
