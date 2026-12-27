@@ -231,12 +231,12 @@ fn auth_agent_present_scan() -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn auth_agent_present_in(proc_root: &Path) -> bool {
-    let mut needles = [""; AGENT_NAMES.len()];
-    let mut i = 0;
-    while i < AGENT_NAMES.len() {
-        needles[i] = truncate_comm(AGENT_NAMES[i]);
-        i += 1;
-    }
+    // Guix's `wrap-program` renames the real binary to `.NAME-real`.
+    let needles: Vec<String> = AGENT_NAMES
+        .iter()
+        .flat_map(|name| [(*name).to_owned(), format!(".{name}-real")])
+        .map(|name| truncate_comm(&name).to_owned())
+        .collect();
 
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return false;
@@ -257,7 +257,7 @@ pub(crate) fn auth_agent_present_in(proc_root: &Path) -> bool {
         let comm = comm.trim();
         // Equality, NOT prefix — `xfce-polkit-*` must not match `xfce-polkit`.
         for needle in &needles {
-            if comm == *needle {
+            if comm == needle {
                 return true;
             }
         }
@@ -491,6 +491,18 @@ mod tests {
         let pid_dir2 = tmp.path().join("789");
         std::fs::create_dir(&pid_dir2).expect("mkdir");
         assert!(!auth_agent_present_in(tmp.path()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auth_agent_present_in_detects_guix_wrapped_agents() {
+        for comm in [".polkit-mate-au", ".lxqt-policykit", ".mate-polkit-re"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let pid = tmp.path().join("42");
+            std::fs::create_dir(&pid).expect("mkdir");
+            std::fs::write(pid.join("comm"), format!("{comm}\n")).expect("write comm");
+            assert!(auth_agent_present_in(tmp.path()), "{comm}");
+        }
     }
 
     /// Regression for equality-vs-`starts_with` agent matching.
