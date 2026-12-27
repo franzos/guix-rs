@@ -217,7 +217,7 @@ The structured progress overlay (`views/progress.rs`) is the default view; the t
 
 ## Known upstream issues
 
-- **[#74396](https://issues.guix.gnu.org/74396)** — channel shadowed by new pull. Supposedly fixed; still observed in practice. Detected in stderr during pull/reconfigure, and for user pulls in build-log and error events too; surfaced as `KnownBug::ChannelShadow74396` with a link. Don't try to work around — the user needs to know.
+- **[#74396](https://issues.guix.gnu.org/74396)** — channel shadowed by new pull. Supposedly fixed; still observed in practice. Detected in stderr during pull/reconfigure, and for user pulls in build-log events too; surfaced as `KnownBug::ChannelShadow74396` with a link. Don't try to work around — the user needs to know.
 - **No upstream polkit action exists.** `guix-daemon` is a different beast (it runs as root via a socket). Our `.policy` is the first polkit action for `guix system reconfigure`. Expect occasional drift if upstream ships one — we'd want to converge.
 
 ## `is_pure_chrome` filter on progress lines

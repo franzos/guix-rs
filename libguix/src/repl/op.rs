@@ -205,7 +205,6 @@ pub(crate) fn status_payload(module: &str, call: &str) -> String {
       (lambda (exn)
         ;; Guix prints its own message before it quits.
         (unless (eq? (exception-kind exn) 'quit)
-          (emit (list 'error (object->string exn)))
           (print-exception (current-error-port) #f
                            (exception-kind exn) (exception-args exn)))
         (quit-with 1))
@@ -372,18 +371,6 @@ pub(crate) fn parse_event_sexp(line: &str) -> Option<ProgressEvent> {
             }
         }
         "substituter-started" | "substituter-succeeded" | "done" => return None,
-        "error" => {
-            let msg = it
-                .next()
-                .and_then(lexpr::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            return Some(ProgressEvent::Line {
-                stream: ProgressStream::Stderr,
-                text: format!("error: {msg}"),
-                redraw: false,
-            });
-        }
         _ => {}
     }
     Some(fallthrough(line))
@@ -566,18 +553,6 @@ mod tests {
     fn drops_done_event() {
         assert!(parse_event_sexp("(done 0)").is_none());
         assert!(parse_event_sexp("(done 1)").is_none());
-    }
-
-    #[test]
-    fn parses_error_event() {
-        let e = parse_event_sexp(r#"(error "oh no")"#);
-        match e {
-            Some(ProgressEvent::Line { text, .. }) => {
-                assert!(text.contains("oh no"), "got text: {text}");
-                assert!(text.starts_with("error:"));
-            }
-            other => panic!("expected Line, got {other:?}"),
-        }
     }
 
     #[test]

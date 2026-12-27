@@ -28,9 +28,8 @@ async fn drain_with_timeout(op: &mut libguix::Operation, total: Duration) -> Vec
 }
 
 /// Smoke test against a real `guix` on the host. We start `pull_repl`,
-/// give it a couple of seconds to emit *something* (banner stderr,
-/// `(error …)` events from misconfiguration, or real build events if
-/// the daemon is reachable), then cancel it.
+/// give it a couple of seconds to emit *something* (banner stderr, or
+/// real build events if the daemon is reachable), then cancel it.
 ///
 /// We don't assert exit-success: a real pull would actually run, which
 /// we don't want from a test. We only assert that the plumbing produced
