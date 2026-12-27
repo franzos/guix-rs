@@ -5,6 +5,7 @@ use crate::error::GuixError;
 use crate::operation::{spawn_operation, Operation, ShadowLine};
 use crate::parsers::recutils::{parse, parse_outputs, split_ws, Record};
 use crate::parsers::tsv;
+use crate::repl::op::validate_package_name;
 use crate::repl::scheme_string;
 use crate::sandbox::{SandboxInfo, SandboxVariant};
 use crate::types::{Generation, InstalledPackage, PackageDetail, PackageSummary};
@@ -80,9 +81,16 @@ impl PackageOps {
         .map_err(|e| GuixError::Parse(format!("sandbox policy read task panicked: {e}")))
     }
 
-    /// `guix package -l`.
+    /// `guix package -l`. Empty when the profile does not exist.
     pub async fn list_generations(&self) -> Result<Vec<Generation>, GuixError> {
-        let out = self.run(&["package", "-l"]).await?;
+        let out = match self.run(&["package", "-l"]).await {
+            Err(GuixError::NonZeroExit { stderr, .. })
+                if stderr.contains("profile '") && stderr.contains("does not exist") =>
+            {
+                return Ok(Vec::new());
+            }
+            other => other?,
+        };
         let s = String::from_utf8_lossy(&out);
         tsv::parse_generations(&s)
     }
@@ -222,8 +230,10 @@ impl PackageOps {
         })
     }
 
-    /// REPL-native install via fd-3 events. Rejects newlines/null bytes in names.
+    /// REPL-native install via fd-3 events. Rejects newlines, null bytes and
+    /// a leading `-` in names.
     pub fn install(&self, packages: &[&str]) -> Result<Operation, GuixError> {
+        packages.iter().try_for_each(|p| validate_package_name(p))?;
         let mut argv: Vec<&str> = vec!["-i"];
         argv.extend(packages.iter().copied());
         let payload = crate::repl::op::build_package_payload(self.profile(), &argv)?;
@@ -232,23 +242,30 @@ impl PackageOps {
 
     /// Removes one entry and installs another in a single transaction.
     pub fn swap(&self, remove: &str, install: &str) -> Result<Operation, GuixError> {
+        validate_package_name(remove)?;
+        validate_package_name(install)?;
         let payload =
             crate::repl::op::build_package_payload(self.profile(), &swap_argv(remove, install))?;
         crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
     }
 
     pub fn remove(&self, packages: &[&str]) -> Result<Operation, GuixError> {
+        packages.iter().try_for_each(|p| validate_package_name(p))?;
         let mut argv: Vec<&str> = vec!["-r"];
         argv.extend(packages.iter().copied());
         let payload = crate::repl::op::build_package_payload(self.profile(), &argv)?;
         crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
     }
 
-    /// `regex = None` upgrades everything; `Some(re)` filters by name.
+    /// `regex = None` upgrades everything; `Some(re)` filters by name and
+    /// can't start with `-`.
     pub fn upgrade(&self, regex: Option<&str>) -> Result<Operation, GuixError> {
         let argv: Vec<&str> = match regex {
             None => vec!["-u"],
-            Some(r) => vec!["-u", r],
+            Some(r) => {
+                validate_package_name(r)?;
+                vec!["-u", r]
+            }
         };
         let payload = crate::repl::op::build_package_payload(self.profile(), &argv)?;
         crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
@@ -579,6 +596,40 @@ mod tests {
             read_sandbox_info(&installed_entry("transmission-sandboxed", store.path())),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn package_methods_reject_option_like_names() {
+        const BAD: &str = "-e(evil)";
+        // `echo` stands in for guix, so an accepted name still spawns.
+        let g = crate::__test_support::guix_with_binary("echo".into());
+        let (package, shell, build) = (g.package(), g.shell(), g.build());
+        let results = [
+            ("install", package.install(&["hello", BAD])),
+            ("remove", package.remove(&["hello", BAD])),
+            ("swap remove", package.swap(BAD, "hello")),
+            ("swap install", package.swap("hello", BAD)),
+            ("upgrade", package.upgrade(Some(BAD))),
+            ("shell run", shell.run(&["hello", BAD], "true", &[])),
+            ("shell package", shell.builder().package(BAD).spawn()),
+            (
+                "shell development",
+                shell.builder().development().package(BAD).spawn(),
+            ),
+            ("build run", build.run(&["hello", BAD])),
+            ("build package", build.builder().package(BAD).spawn()),
+        ];
+        let accepted: Vec<_> = results
+            .iter()
+            .filter(|(_, r)| !matches!(r, Err(e) if e.to_string().contains("invalid package name")))
+            .map(|(method, _)| *method)
+            .collect();
+        assert_eq!(accepted, Vec::<&str>::new());
+
+        package.upgrade(None).expect("upgrade without a regex");
+        shell
+            .run(&["hello"], "ls", &["-l"])
+            .expect("dash in the command's arguments");
     }
 
     #[test]

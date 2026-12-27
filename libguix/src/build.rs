@@ -6,11 +6,10 @@
 
 use std::path::PathBuf;
 
-use futures_util::StreamExt;
-
 use crate::cmd::guix_cmd;
 use crate::error::GuixError;
 use crate::operation::{spawn_operation, Operation};
+use crate::repl::op::validate_package_name;
 use crate::types::{ProgressEvent, ProgressStream};
 use crate::Guix;
 
@@ -38,45 +37,22 @@ impl BuildOps {
     }
 
     /// Drains `op`'s event stream to completion and returns every
-    /// `/gnu/store/...` line emitted on stdout. Errors mirror
-    /// [`Operation::await_completion`] semantics.
-    pub async fn collect_store_paths(mut op: Operation) -> Result<Vec<PathBuf>, GuixError> {
+    /// `/gnu/store/...` line emitted on stdout. Errors are those of
+    /// [`Operation::await_completion`].
+    pub async fn collect_store_paths(op: Operation) -> Result<Vec<PathBuf>, GuixError> {
         let mut paths: Vec<PathBuf> = Vec::new();
-        let mut last_exit: Option<i32> = None;
-
-        while let Some(batch) = op.events.next().await {
-            for evt in batch {
-                match evt {
-                    ProgressEvent::Line {
-                        stream: ProgressStream::Stdout,
-                        text,
-                        ..
-                    } => {
-                        if let Some(p) = parse_store_path(&text) {
-                            paths.push(p);
-                        }
-                    }
-                    ProgressEvent::StorePathListed { path } => {
-                        if let Some(p) = parse_store_path(&path) {
-                            paths.push(p);
-                        }
-                    }
-                    ProgressEvent::ExitSummary { code, .. } => {
-                        last_exit = Some(code);
-                    }
-                    _ => {}
-                }
+        op.complete_with(|evt| {
+            if let ProgressEvent::Line {
+                stream: ProgressStream::Stdout,
+                text,
+                ..
+            } = evt
+            {
+                paths.extend(parse_store_path(&text));
             }
-        }
-
-        match last_exit {
-            Some(0) => Ok(paths),
-            Some(code) => Err(GuixError::OperationFailed {
-                code,
-                stderr_tail: String::new(),
-            }),
-            None => Err(GuixError::Cancelled),
-        }
+        })
+        .await?;
+        Ok(paths)
     }
 
     /// Spawn and drain in one call. See [`Self::collect_store_paths`] for
@@ -87,9 +63,9 @@ impl BuildOps {
     }
 }
 
-/// Matches a bare `/gnu/store/...` token (no internal whitespace). Trims
-/// leading whitespace so indented listings parse too. Returns `None` for
-/// lines that mention store paths in passing (e.g. build phase chatter).
+/// Matches a bare `/gnu/store/...` token (no internal whitespace). Returns
+/// `None` for lines that mention store paths in passing (e.g. build phase
+/// chatter).
 fn parse_store_path(text: &str) -> Option<PathBuf> {
     let t = text.trim();
     if !t.starts_with("/gnu/store/") {
@@ -202,14 +178,12 @@ impl BuildBuilder {
         self
     }
 
+    /// Fails on a package name with a leading `-`.
     pub fn spawn(self) -> Result<Operation, GuixError> {
-        let argv = self.argv();
-        let c = guix_cmd(
-            self.guix.binary_path(),
-            self.guix.profile_path(),
-            true,
-            &argv,
-        );
+        self.packages
+            .iter()
+            .try_for_each(|p| validate_package_name(p))?;
+        let c = guix_cmd(self.guix.binary_path(), None, false, self.argv());
         spawn_operation(c)
     }
 
@@ -397,5 +371,40 @@ mod tests {
                 PathBuf::from("/gnu/store/def-coreutils"),
             ]
         );
+    }
+
+    fn sh(script: &str) -> Operation {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]);
+        crate::__test_support::operation_from_command(c).expect("spawn sh")
+    }
+
+    #[tokio::test]
+    async fn indented_stderr_drv_is_not_a_result() {
+        let op = sh("echo 'The following derivation will be built:' >&2
+             echo '  /gnu/store/abc-hello.drv' >&2
+             echo /gnu/store/def-hello");
+        let paths = BuildOps::collect_store_paths(op).await.expect("drain ok");
+        assert_eq!(paths, vec![PathBuf::from("/gnu/store/def-hello")]);
+    }
+
+    #[tokio::test]
+    async fn failed_build_carries_stderr_tail() {
+        let op = sh("echo 'guix build: error: hello: unknown package' >&2; exit 1");
+        let err = BuildOps::collect_store_paths(op)
+            .await
+            .expect_err("must fail");
+        let GuixError::OperationFailed { code, stderr_tail } = err else {
+            panic!("got {err:?}");
+        };
+        assert_eq!(code, 1);
+        assert!(stderr_tail.contains("unknown package"), "{stderr_tail:?}");
+    }
+
+    #[tokio::test]
+    async fn build_never_passes_profile() {
+        let g = crate::__test_support::guix_with_binary("echo".into()).with_profile("/p");
+        let op = g.build().run(&["hello"]).expect("spawn");
+        assert_eq!(crate::__test_support::stdout_of(op).await, "build hello");
     }
 }

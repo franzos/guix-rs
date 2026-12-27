@@ -1,8 +1,9 @@
-;;; installed_ops.scm — read-side introspection over the user profile.
+;;; installed_ops.scm — read-side introspection over a profile.
 ;;;
 ;;; Exposes a single helper to Rust: walks the manifest at PROFILE-PATH
-;;; and emits `(name version source-file (channel-name ...))` tuples for
-;;; every entry. The Rust side groups packages by channel name.
+;;; and emits `(name version output item (channel-name ...))` tuples for
+;;; every entry, where ITEM is the entry's store path. The Rust side groups
+;;; packages by channel name.
 ;;;
 ;;; Provenance is computed by `(guix describe) package-channels` — the
 ;;; same routine `guix describe` and `guix package --list-profiles` use.
@@ -30,20 +31,14 @@
                            (version (manifest-entry-version e))
                            (pkg     (false-if-exception
                                      (specification->package name)))
-                           (source  (libguix-rs:package-source-file pkg))
                            (chans   (libguix-rs:package-channel-names pkg)))
-                      (list name version source chans)))
+                      (list name version
+                            (manifest-entry-output e)
+                            (manifest-entry-item e)
+                            chans)))
                   entries))))
    (lambda (key . args)
      (list 'error (format #f "~a: ~a" key args)))))
-
-;; The package's source-file (the `.scm` defining it), as recorded in
-;; `(package-location)`. Returns "" if unavailable — Rust tolerates the
-;; empty string and treats it as a missing field.
-(define (libguix-rs:package-source-file pkg)
-  (let* ((loc (and pkg (false-if-exception (package-location pkg))))
-         (file (and loc (false-if-exception (location-file loc)))))
-    (if (string? file) file "")))
 
 ;; Wraps `(guix describe) package-channels`. Returns a list of channel
 ;; names as strings. Empty list on failure or when attribution couldn't

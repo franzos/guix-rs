@@ -136,6 +136,16 @@ pub(crate) fn validate_arg(arg: &str) -> Result<(), GuixError> {
     Ok(())
 }
 
+/// Guix parses a name with a leading `-` as an option, and `-e` evaluates code.
+pub(crate) fn validate_package_name(name: &str) -> Result<(), GuixError> {
+    if name.starts_with('-') {
+        return Err(GuixError::repl(format!(
+            "invalid package name: {name:?} starts with `-`"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_package_payload(
     profile: Option<&Path>,
     argv: &[&str],

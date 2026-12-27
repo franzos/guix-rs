@@ -34,12 +34,10 @@ async fn list_installed_runs() {
 #[tokio::test]
 async fn list_generations_runs() {
     let g = Guix::discover().await.expect("discover");
-    let gens = g
-        .package()
+    g.package()
         .list_generations()
         .await
         .expect("list_generations");
-    assert!(!gens.is_empty(), "expected at least one generation");
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::cmd::guix_cmd;
 use crate::error::GuixError;
 use crate::operation::{spawn_operation, Operation};
+use crate::repl::op::validate_package_name;
 use crate::Guix;
 
 #[derive(Clone)]
@@ -135,12 +136,18 @@ impl ShellBuilder {
         self
     }
 
+    /// Fails on a package name with a leading `-`. The configured profile is
+    /// used only without packages and manifest, as guix rejects the combination.
     pub fn spawn(self) -> Result<Operation, GuixError> {
+        for ShellArg::Package(n) | ShellArg::DevelopmentPackage(n) in &self.items {
+            validate_package_name(n)?;
+        }
+        let with_profile = self.items.is_empty() && self.manifest.is_none();
         let argv = self.argv();
         let c = guix_cmd(
             self.guix.binary_path(),
             self.guix.profile_path(),
-            true,
+            with_profile,
             &argv,
         );
         spawn_operation(c)
@@ -276,5 +283,25 @@ mod tests {
             .package("coreutils")
             .argv();
         assert_eq!(argv, vec!["shell", "-D", "hello", "git", "-D", "coreutils"]);
+    }
+
+    async fn sent_args(b: impl FnOnce(ShellBuilder) -> ShellBuilder) -> String {
+        let g = crate::__test_support::guix_with_binary("echo".into()).with_profile("/p");
+        crate::__test_support::stdout_of(b(g.shell().builder()).spawn().expect("spawn")).await
+    }
+
+    #[tokio::test]
+    async fn shell_passes_profile_only_without_packages_or_manifest() {
+        assert_eq!(sent_args(|b| b).await, "shell -p /p");
+        assert_eq!(
+            sent_args(|b| b.pure().command("ls", &[])).await,
+            "shell -p /p --pure -- ls"
+        );
+        assert_eq!(sent_args(|b| b.package("hello")).await, "shell hello");
+        assert_eq!(
+            sent_args(|b| b.development().package("hello")).await,
+            "shell -D hello"
+        );
+        assert_eq!(sent_args(|b| b.manifest("/m.scm")).await, "shell -m /m.scm");
     }
 }

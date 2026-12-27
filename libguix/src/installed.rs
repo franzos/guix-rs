@@ -1,4 +1,4 @@
-//! Profile introspection: walks the user's manifest and buckets the
+//! Profile introspection: walks the profile's manifest and buckets the
 //! installed packages by their source channel.
 //!
 //! Attribution comes from `(guix describe) package-channels` — the same
@@ -50,12 +50,16 @@ impl InstalledOps {
     /// failed) bucket to `(unknown)`. When `package-channels` returns
     /// multiple names, the first wins — same behavior as `guix describe`.
     ///
-    /// Walks the user's current profile manifest via the REPL actor's
+    /// Walks the manifest of the configured profile, or else of
+    /// `$GUIX_PROFILE` or `~/.guix-profile`, via the REPL actor's
     /// persistent namespace. Slow on big profiles (~hundreds of ms) —
     /// callers should cache.
     pub async fn by_channel(&self) -> Result<HashMap<String, Vec<InstalledPackage>>, GuixError> {
         let repl = self.guix.repl().await?;
-        let profile = resolve_profile_path()?;
+        let profile = match self.guix.profile_path() {
+            Some(p) => p.to_owned(),
+            None => default_profile_path()?,
+        };
         let profile_str = profile.to_string_lossy().into_owned();
 
         let escaped = scheme_string(&profile_str);
@@ -104,7 +108,7 @@ fn interpret_response(value: lexpr::Value) -> Result<Vec<InstalledEntry>, GuixEr
 /// profile. We don't validate existence here — the Scheme helper
 /// returns an empty list on any failure, which is the right shape for
 /// "not introspectable".
-fn resolve_profile_path() -> Result<PathBuf, GuixError> {
+fn default_profile_path() -> Result<PathBuf, GuixError> {
     if let Some(p) = std::env::var_os("GUIX_PROFILE") {
         return Ok(PathBuf::from(p));
     }
@@ -117,12 +121,13 @@ fn resolve_profile_path() -> Result<PathBuf, GuixError> {
 struct InstalledEntry {
     name: String,
     version: String,
-    source_file: String,
+    output: String,
+    store_path: String,
     channels: Vec<String>,
 }
 
 /// Parses the Scheme response shape:
-/// `((name version source-file (channel-name ...)) ...)`.
+/// `((name version output store-path (channel-name ...)) ...)`.
 ///
 /// Symbols and strings are both accepted for the leaf fields so the
 /// parser tolerates either reader output. Malformed entries are
@@ -139,14 +144,16 @@ fn parse_entries(value: lexpr::Value) -> Vec<InstalledEntry> {
         };
         let mut name = String::new();
         let mut version = String::new();
-        let mut source_file = String::new();
+        let mut output = String::new();
+        let mut store_path = String::new();
         let mut channels: Vec<String> = Vec::new();
         for (i, field) in fields.enumerate() {
             match i {
                 0 => name = scheme_string_value(field).unwrap_or_default(),
                 1 => version = scheme_string_value(field).unwrap_or_default(),
-                2 => source_file = scheme_string_value(field).unwrap_or_default(),
-                3 => {
+                2 => output = scheme_string_value(field).unwrap_or_default(),
+                3 => store_path = scheme_string_value(field).unwrap_or_default(),
+                4 => {
                     if let Some(list) = field.list_iter() {
                         for ch in list {
                             if let Some(s) = scheme_string_value(ch) {
@@ -164,7 +171,8 @@ fn parse_entries(value: lexpr::Value) -> Vec<InstalledEntry> {
             out.push(InstalledEntry {
                 name,
                 version,
-                source_file,
+                output,
+                store_path,
                 channels,
             });
         }
@@ -190,15 +198,11 @@ fn bucket_entries(entries: Vec<InstalledEntry>) -> HashMap<String, Vec<Installed
             .first()
             .cloned()
             .unwrap_or_else(|| UNKNOWN_BUCKET.to_owned());
-        // The Rust-side `InstalledPackage` carries a store_path; we
-        // don't have one for these manifest-derived rows, so we store
-        // the source-file path as a best-effort. The GUI only displays
-        // name + version from this struct.
         buckets.entry(bucket).or_default().push(InstalledPackage {
             name: e.name,
             version: e.version,
-            output: "out".into(),
-            store_path: PathBuf::from(e.source_file),
+            output: e.output,
+            store_path: PathBuf::from(e.store_path),
             sandbox: None,
         });
     }
@@ -210,13 +214,13 @@ mod tests {
     use super::*;
     use lexpr::from_str;
 
-    /// Parses the canonical four-field shape and buckets each entry
+    /// Parses the canonical five-field shape and buckets each entry
     /// under its first channel name.
     #[test]
     fn parses_and_buckets_typical_response() {
         let v = from_str(
-            r#"(("hello" "2.12" "/path/to/foo.scm" ("guix"))
-                ("panther-foo" "0.4" "/path/to/bar.scm" ("pantherx")))"#,
+            r#"(("hello" "2.12" "out" "/gnu/store/abc-hello-2.12" ("guix"))
+                ("panther-foo" "0.4" "out" "/gnu/store/def-panther-foo-0.4" ("pantherx")))"#,
         )
         .unwrap();
         let entries = parse_entries(v);
@@ -232,11 +236,24 @@ mod tests {
         assert_eq!(px[0].name, "panther-foo");
     }
 
+    #[test]
+    fn bucket_keeps_output_and_store_path() {
+        let v = from_str(r#"(("bind" "9.18" "utils" "/gnu/store/abc-bind-9.18-utils" ("guix")))"#)
+            .unwrap();
+        let buckets = bucket_entries(parse_entries(v));
+        let bind = &buckets.get("guix").expect("guix bucket present")[0];
+        assert_eq!(bind.spec(), "bind:utils");
+        assert_eq!(
+            bind.store_path,
+            PathBuf::from("/gnu/store/abc-bind-9.18-utils")
+        );
+    }
+
     /// An empty channel list signals attribution failure — bucket to
     /// `(unknown)` rather than dropping the package.
     #[test]
     fn empty_channel_list_buckets_to_unknown() {
-        let v = from_str(r#"(("orphan" "1.0" "" ()))"#).unwrap();
+        let v = from_str(r#"(("orphan" "1.0" "out" "/gnu/store/abc-orphan-1.0" ()))"#).unwrap();
         let entries = parse_entries(v);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].channels, Vec::<String>::new());
@@ -250,7 +267,9 @@ mod tests {
     /// `guix describe`'s display behavior.
     #[test]
     fn multi_channel_picks_first() {
-        let v = from_str(r#"(("shared" "1.0" "/x.scm" ("nonguix" "guix")))"#).unwrap();
+        let v =
+            from_str(r#"(("shared" "1.0" "out" "/gnu/store/abc-shared-1.0" ("nonguix" "guix")))"#)
+                .unwrap();
         let buckets = bucket_entries(parse_entries(v));
         assert!(buckets.contains_key("nonguix"));
         assert!(!buckets.contains_key("guix"));
@@ -260,7 +279,7 @@ mod tests {
     /// symbols, e.g. unquoted channel names) coerce to strings.
     #[test]
     fn accepts_symbol_channel_names() {
-        let v = from_str(r#"(("hello" "2.12" "/x.scm" (guix)))"#).unwrap();
+        let v = from_str(r#"(("hello" "2.12" "out" "/gnu/store/abc-hello-2.12" (guix)))"#).unwrap();
         let buckets = bucket_entries(parse_entries(v));
         assert!(buckets.contains_key("guix"));
     }

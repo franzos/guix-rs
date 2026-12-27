@@ -118,10 +118,33 @@ pub mod __test_support {
     use crate::operation::{spawn_operation_with, ExitClassifier, Operation, ShadowLine};
     use crate::pull::PullOps;
     use crate::system::SystemOps;
+    #[cfg(test)]
+    use crate::types::{ProgressEvent, ProgressStream};
     use crate::{Guix, Repl};
 
     pub fn operation_from_command(cmd: Command) -> Result<Operation, GuixError> {
         crate::operation::spawn_operation(cmd)
+    }
+
+    /// The lines `op` prints on stdout, joined with newlines.
+    #[cfg(test)]
+    pub(crate) async fn stdout_of(mut op: Operation) -> String {
+        use futures_util::StreamExt;
+
+        let mut lines = Vec::new();
+        while let Some(batch) = op.events.next().await {
+            for event in batch {
+                if let ProgressEvent::Line {
+                    stream: ProgressStream::Stdout,
+                    text,
+                    ..
+                } = event
+                {
+                    lines.push(text);
+                }
+            }
+        }
+        lines.join("\n")
     }
 
     pub fn pkexec_operation_from_command(cmd: Command) -> Result<Operation, GuixError> {

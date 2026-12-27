@@ -73,13 +73,22 @@ impl Operation {
     /// Error precedence on non-zero exit: `KnownBug` > `Polkit` (pkexec
     /// reserved codes only) > `OperationFailed`. Stream ending without
     /// an `ExitSummary` returns `Cancelled`.
-    pub async fn await_completion(mut self) -> Result<(), GuixError> {
+    pub async fn await_completion(self) -> Result<(), GuixError> {
+        self.complete_with(|_| {}).await
+    }
+
+    /// [`Self::await_completion`], passing every event to `on_event`.
+    pub(crate) async fn complete_with(
+        mut self,
+        mut on_event: impl FnMut(ProgressEvent),
+    ) -> Result<(), GuixError> {
         let mut last_exit: Option<i32> = None;
         while let Some(batch) = self.events.next().await {
             for evt in batch {
                 if let ProgressEvent::ExitSummary { code, .. } = evt {
                     last_exit = Some(code);
                 }
+                on_event(evt);
             }
         }
         match last_exit {

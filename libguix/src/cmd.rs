@@ -26,7 +26,8 @@ pub(crate) fn cmd(program: impl AsRef<OsStr>) -> Command {
 }
 
 /// `-p` is a subcommand flag — spliced after the subcommand. Pass
-/// `with_profile=false` for `gc` / top-level `pull` which don't accept it.
+/// `with_profile=false` for `build` / `gc` / top-level `pull` which don't
+/// accept it.
 /// `kill_on_drop` is a panic-safety backstop only; normal cancel goes via
 /// [`crate::process::graceful_kill`].
 pub(crate) fn guix_cmd<I, S>(
