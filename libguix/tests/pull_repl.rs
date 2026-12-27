@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use libguix::{Guix, ProgressEvent};
+#[cfg(feature = "live-tests")]
+use libguix::Guix;
+use libguix::{__test_support::guix_with_binary, ProgressEvent};
 
 /// Helper: drain events with a wall-clock deadline so a stuck pipe
 /// doesn't hang the test runner.
@@ -94,18 +96,9 @@ async fn pull_repl_spawns_against_real_guix() {
 async fn pull_repl_fd3_pipe_carries_events() {
     // Build a fake `guix` shim with a script that writes events to fd 3.
     let dir = tempfile::tempdir().expect("tempdir");
-    let bin_dir = dir.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    let guix_path = bin_dir.join("guix");
+    let guix_path = dir.path().join("guix");
 
-    // Make `Guix::discover` resolve our fake by setting `GUIX_PROFILE`
-    // (its first-priority candidate). We also rewrite the shim to
-    // handle `--version` for the discover pre-flight.
     let script = r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    echo "guix (Guix) 9999-01-01.00"
-    exit 0
-fi
 cat > /dev/null
 {
   printf '(build-started "/gnu/store/abc-foo.drv" "-" "x86_64-linux" "")\n'
@@ -124,27 +117,10 @@ exit 0
         std::fs::set_permissions(&guix_path, perms).expect("chmod");
     }
 
-    let old_profile = std::env::var_os("GUIX_PROFILE");
-    std::env::set_var("GUIX_PROFILE", dir.path());
-
-    let g = match Guix::discover().await {
-        Ok(g) => g,
-        Err(e) => {
-            if let Some(p) = old_profile {
-                std::env::set_var("GUIX_PROFILE", p);
-            } else {
-                std::env::remove_var("GUIX_PROFILE");
-            }
-            panic!("fake-guix discover failed: {e}");
-        }
-    };
-    assert_eq!(
-        g.binary(),
-        guix_path.as_path(),
-        "discover should resolve our fake guix"
-    );
-
-    let mut op = g.pull().user().expect("pull().user()");
+    let mut op = guix_with_binary(guix_path)
+        .pull()
+        .user()
+        .expect("pull().user()");
     // Drain — fake exits quickly. We drain to channel close so the
     // ExitSummary lands in the captured set; a 15s outer timeout
     // protects against a stuck pipe.
@@ -158,12 +134,6 @@ exit 0
     let events = tokio::time::timeout(Duration::from_secs(15), drain_fut)
         .await
         .expect("drain timed out");
-
-    if let Some(p) = old_profile {
-        std::env::set_var("GUIX_PROFILE", p);
-    } else {
-        std::env::remove_var("GUIX_PROFILE");
-    }
 
     // Should observe at least the three typed events + a Line for the
     // unmapped substituter-started + ExitSummary at the end.

@@ -43,6 +43,15 @@ The long-lived REPL actor lives in `libguix/src/repl/actor.rs`.
 
 The protocol emits more than one `(values …)` form per request: top-level `use-modules` returns `(values (non-self-quoting <handle> "#<unspecified>"))` before the actual `(values (value …))`. The actor classifies frames and keeps reading until it sees the real payload.
 
+### String escapes: `r6rs-hex-escapes`
+
+By default Guile writes a non-breaking space as `\xa0` and a zero-width space as `\u200b`; `lexpr` only reads the R6RS form, `\xa0;` and `\x200b;`. The `r6rs-hex-escapes` read option switches both `write` and `read` to that form:
+
+- The actor enables it at startup. `wrap_expr` turns it off while a form runs, so Scheme files are read and written with Guile's default escapes, and back on for the reply.
+- The fd-3 payload enables it only while it writes an event.
+
+A request is read with the option on: a string literal in a form passed to `Repl::eval` needs `"\xa0;"`. `scheme_string` only emits `\\` and `\"`, which read the same either way.
+
 ### Fresh-module isolation
 
 Without isolation, `(define + -)` in one eval poisons every subsequent eval until the REPL restarts. Each request is wrapped via `make-module` + `beautify-user-module!` + `eval form-in-fresh-module`. Live test `repl_fresh_module_isolation` pins this — keep it green.
@@ -77,10 +86,11 @@ Warmup is ~10–15 s on a truly cold host, ~1–2 s when Guile's `.go` cache is 
 
 For write ops that are driven through the REPL (`pull`, `install`, `upgrade`, `remove`), we wire **fd 3** in the child via `pre_exec` `dup2`, and the Scheme payload writes structured event s-expressions to that fd from inside `with-status-report`. The Rust side parses each event into a typed `ProgressEvent` — no fragile stderr-regex scraping. See `libguix/src/repl/op.rs` and `(guix status)` upstream.
 
-Two non-obvious bits:
+Three non-obvious bits:
 
 - **`call-with-status-verbosity` monkey-patch.** Both `guix-pull` and `guix-package` internally call `(with-status-verbosity verbosity …)`, which re-parameterises `current-build-output-port` away from our handler. The Scheme payload no-ops `call-with-status-verbosity` so the outer `with-status-report` survives. This is a hack — but it works and is documented inline. A clean fix would be upstreaming a `current-status-handler` parameter in `(guix status)`.
 - **Parent must close its copy of the write fd post-spawn.** Otherwise the fd-3 reader never sees EOF when the child exits. Hit this in testing; fix is in `op.rs` after `cmd.spawn()`.
+- **The payload exits 1 itself on failure.** The machine REPL survives an exception and exits 0 at the end of its input. The code Guix quit with can't be read in Guile 3.0.11, so only success or failure is reported.
 
 The legacy stderr-parsing path (`parsers/progress.rs`) still drives `system().pull()` and `system().reconfigure()` — those go through `pkexec` and the fd-3 trick doesn't survive the privilege boundary (see next section). Both paths emit the same `ProgressEvent` enum, so the GUI doesn't care which source produced an event.
 
@@ -178,7 +188,7 @@ The structured progress overlay (`views/progress.rs`) is the default view; the t
 
 ## Known upstream issues
 
-- **[#74396](https://issues.guix.gnu.org/74396)** — channel shadowed by new pull. Supposedly fixed; still observed in practice. Detected via stderr regex during pull/reconfigure, surfaced as `KnownBug::ChannelShadow74396` with a link. Don't try to work around — the user needs to know.
+- **[#74396](https://issues.guix.gnu.org/74396)** — channel shadowed by new pull. Supposedly fixed; still observed in practice. Detected in stderr during pull/reconfigure, and for user pulls in build-log and error events too; surfaced as `KnownBug::ChannelShadow74396` with a link. Don't try to work around — the user needs to know.
 - **No upstream polkit action exists.** `guix-daemon` is a different beast (it runs as root via a socket). Our `.policy` is the first polkit action for `guix system reconfigure`. Expect occasional drift if upstream ships one — we'd want to converge.
 
 ## `is_pure_chrome` filter on progress lines

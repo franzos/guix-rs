@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{GuixError, PolkitFailure};
 use crate::parsers::lines::Splitter;
-use crate::parsers::progress::parse_line;
+use crate::parsers::progress::{is_channel_shadow_line, parse_line};
 use crate::process::graceful_kill;
 use crate::types::{KnownBug, ProgressEvent, ProgressStream};
 
@@ -37,6 +37,17 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Vec<ProgressEvent>> + Send + 's
 pub(crate) enum ExitClassifier {
     Standard,
     Pkexec,
+}
+
+/// What a channel-shadow line is reported as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShadowLine {
+    /// `KnownBug` instead of the line.
+    Replace,
+    /// The line, then `KnownBug`.
+    Append,
+    /// The line only: an ordinary failed Guile build prints the same words.
+    Ignore,
 }
 
 /// Hold this to read events; drop to cancel (SIGTERM → 5s → SIGKILL).
@@ -268,6 +279,7 @@ pub(crate) fn spawn_operation_with(
         ProgressStream::Stdout,
         parse_tx.clone(),
         None,
+        ShadowLine::Replace,
         known_bugs.clone(),
     );
     spawn_reader(
@@ -275,6 +287,7 @@ pub(crate) fn spawn_operation_with(
         ProgressStream::Stderr,
         parse_tx.clone(),
         Some(stderr_ring.clone()),
+        ShadowLine::Replace,
         known_bugs.clone(),
     );
     drop(parse_tx);
@@ -339,11 +352,34 @@ fn status_to_code(status: std::process::ExitStatus) -> i32 {
     -1
 }
 
-fn spawn_reader<R>(
+/// Returns `false` once the receiver is gone.
+pub(crate) async fn send_event(
+    evt: ProgressEvent,
+    shadow: ShadowLine,
+    tx: &mpsc::Sender<ProgressEvent>,
+    known_bugs: &StdMutex<BTreeSet<KnownBug>>,
+) -> bool {
+    let is_shadow =
+        matches!(&evt, ProgressEvent::Line { text, .. } if is_channel_shadow_line(text));
+    if !is_shadow || shadow == ShadowLine::Ignore {
+        return tx.send(evt).await.is_ok();
+    }
+    let bug = KnownBug::ChannelShadow74396;
+    if let Ok(mut s) = known_bugs.lock() {
+        s.insert(bug);
+    }
+    if shadow == ShadowLine::Append && tx.send(evt).await.is_err() {
+        return false;
+    }
+    tx.send(ProgressEvent::KnownBug(bug)).await.is_ok()
+}
+
+pub(crate) fn spawn_reader<R>(
     reader: R,
     stream: ProgressStream,
     tx: mpsc::Sender<ProgressEvent>,
     stderr_ring: Option<Arc<StdMutex<StderrRing>>>,
+    shadow: ShadowLine,
     known_bugs: Arc<StdMutex<BTreeSet<KnownBug>>>,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -366,12 +402,7 @@ fn spawn_reader<R>(
             splitter.feed(&buf[..n], &mut frames);
             for frame in frames {
                 let evt = parse_line(stream, &frame.text, frame.redraw);
-                if let ProgressEvent::KnownBug(bug) = evt {
-                    if let Ok(mut s) = known_bugs.lock() {
-                        s.insert(bug);
-                    }
-                }
-                if tx.send(evt).await.is_err() {
+                if !send_event(evt, shadow, &tx, &known_bugs).await {
                     return;
                 }
             }
@@ -380,12 +411,7 @@ fn spawn_reader<R>(
         splitter.flush_eof(&mut tail);
         for frame in tail {
             let evt = parse_line(stream, &frame.text, frame.redraw);
-            if let ProgressEvent::KnownBug(bug) = evt {
-                if let Ok(mut s) = known_bugs.lock() {
-                    s.insert(bug);
-                }
-            }
-            if tx.send(evt).await.is_err() {
+            if !send_event(evt, shadow, &tx, &known_bugs).await {
                 return;
             }
         }

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::error::GuixError;
-use crate::operation::{spawn_operation_with, Operation};
+use crate::operation::{spawn_operation_with, Operation, ShadowLine};
 use crate::options::{privileged_guix_cmd, BuildOptions, Privilege};
 use crate::repl;
 use crate::system::GUIX_PROFILES_ROOT;
@@ -23,7 +23,7 @@ impl PullOps {
     /// fd-3 events instead of stderr scraping. See `crate::repl::op`.
     pub fn user(&self) -> Result<Operation, GuixError> {
         let payload = repl::op::status_payload("(guix scripts pull)", "(guix-pull)");
-        repl::op::spawn_repl_op(self.guix.binary_path(), &payload)
+        repl::op::spawn_repl_op(self.guix.binary_path(), &payload, ShadowLine::Append)
     }
 
     /// `guix pull` for the root catalog. Under [`Privilege::Pkexec`]

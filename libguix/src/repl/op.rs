@@ -2,12 +2,13 @@
 //! parent dup2's a pipe onto fd 3, Scheme payload writes structured
 //! event s-expressions there. See NOTES.md.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,12 +17,18 @@ use tokio::sync::mpsc;
 
 use crate::error::GuixError;
 use crate::operation::{
-    assemble_operation, new_stderr_ring, ExitClassifier, Operation, StderrRing,
+    assemble_operation, new_stderr_ring, send_event, spawn_reader, ExitClassifier, Operation,
+    ShadowLine,
 };
+use crate::parsers::lines::strip_ansi;
 use crate::repl::scheme_string;
 use crate::types::{KnownBug, ProgressEvent, ProgressStream};
 
-pub(crate) fn spawn_repl_op(binary: &Path, scheme_payload: &str) -> Result<Operation, GuixError> {
+pub(crate) fn spawn_repl_op(
+    binary: &Path,
+    scheme_payload: &str,
+    shadow: ShadowLine,
+) -> Result<Operation, GuixError> {
     let (read_owned, write_owned) = make_pipe()?;
 
     let mut cmd = Command::new(binary);
@@ -75,12 +82,19 @@ pub(crate) fn spawn_repl_op(binary: &Path, scheme_payload: &str) -> Result<Opera
     let (event_tx, event_rx) = mpsc::channel::<ProgressEvent>(1024);
 
     let stderr_ring = new_stderr_ring();
-    let known_bugs = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let known_bugs = Arc::new(Mutex::new(BTreeSet::new()));
 
-    spawn_event_reader(events_read, event_tx.clone());
+    spawn_event_reader(events_read, event_tx.clone(), shadow, known_bugs.clone());
 
     if let Some(stderr) = child.stderr.take() {
-        spawn_stderr_reader(stderr, event_tx.clone(), stderr_ring.clone());
+        spawn_reader(
+            stderr,
+            ProgressStream::Stderr,
+            event_tx.clone(),
+            Some(stderr_ring.clone()),
+            shadow,
+            known_bugs.clone(),
+        );
     }
 
     // Drain stdout so the pipe doesn't fill — we get events from fd 3 only.
@@ -163,26 +177,39 @@ pub(crate) fn status_payload(module: &str, call: &str) -> String {
                {module}
                (ice-9 ports))
   (let ((event-port (fdopen 3 "w")))
+    (define (emit event)
+      (dynamic-wind
+        (lambda () (read-enable 'r6rs-hex-escapes))
+        (lambda ()
+          (write event event-port)
+          (newline event-port)
+          (force-output event-port))
+        (lambda () (read-disable 'r6rs-hex-escapes))))
+    (define (quit-with code)
+      (force-output (current-output-port))
+      (force-output (current-error-port))
+      (primitive-exit code))
     (setvbuf event-port 'line)
     (module-set! (resolve-module '(guix status))
                  'call-with-status-verbosity
                  (lambda (level thunk) (thunk)))
     (with-exception-handler
       (lambda (exn)
-        (write (list 'error (object->string exn)) event-port)
-        (newline event-port)
-        (force-output event-port))
+        ;; Guix prints its own message before it quits.
+        (unless (eq? (exception-kind exn) 'quit)
+          (emit (list 'error (object->string exn)))
+          (print-exception (current-error-port) #f
+                           (exception-kind exn) (exception-args exn)))
+        (quit-with 1))
       (lambda ()
         (with-status-report
-          (lambda (event _old _new)
-            (write event event-port)
-            (newline event-port)
-            (force-output event-port))
+          (lambda (event _old _new) (emit event))
           {call})
-        (write '(done 0) event-port)
-        (newline event-port)
-        (force-output event-port))
+        (emit '(done 0))
+        (quit-with 0))
       #:unwind? #t)))
+;; Reached only when the form above failed before its handler was in place.
+(primitive-exit 1)
 "#
     )
 }
@@ -201,7 +228,12 @@ fn make_pipe() -> Result<(OwnedFd, OwnedFd), GuixError> {
     Ok((read_owned, write_owned))
 }
 
-fn spawn_event_reader(read: tokio::net::unix::pipe::Receiver, tx: mpsc::Sender<ProgressEvent>) {
+fn spawn_event_reader(
+    read: tokio::net::unix::pipe::Receiver,
+    tx: mpsc::Sender<ProgressEvent>,
+    shadow: ShadowLine,
+    known_bugs: Arc<Mutex<BTreeSet<KnownBug>>>,
+) {
     tokio::spawn(async move {
         let mut r = BufReader::new(read);
         let mut line = String::new();
@@ -218,36 +250,7 @@ fn spawn_event_reader(read: tokio::net::unix::pipe::Receiver, tx: mpsc::Sender<P
             let Some(evt) = parse_event_sexp(trimmed) else {
                 continue;
             };
-            if tx.send(evt).await.is_err() {
-                return;
-            }
-        }
-    });
-}
-
-fn spawn_stderr_reader(
-    stderr: tokio::process::ChildStderr,
-    tx: mpsc::Sender<ProgressEvent>,
-    ring: Arc<std::sync::Mutex<StderrRing>>,
-) {
-    tokio::spawn(async move {
-        let mut r = BufReader::new(stderr);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match r.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            if let Ok(mut g) = ring.lock() {
-                g.push(line.as_bytes());
-            }
-            let evt = ProgressEvent::Line {
-                stream: ProgressStream::Stderr,
-                text: line.trim_end_matches('\n').to_owned(),
-                redraw: false,
-            };
-            if tx.send(evt).await.is_err() {
+            if !send_event(evt, shadow, &tx, &known_bugs).await {
                 return;
             }
         }
@@ -299,14 +302,17 @@ pub(crate) fn parse_event_sexp(line: &str) -> Option<ProgressEvent> {
             }
         }
         "build-log" => {
-            // Strip trailing `\n` — terminal buffer adds its own `\r\n`.
+            // Strip the terminator — terminal buffer adds its own.
             let _pid = it.next();
             if let Some(text) = it.next().and_then(lexpr::Value::as_str) {
-                let stripped = text.strip_suffix('\n').unwrap_or(text);
+                let (text, redraw) = match text.strip_suffix('\r') {
+                    Some(t) => (t, true),
+                    None => (text.strip_suffix('\n').unwrap_or(text), false),
+                };
                 return Some(ProgressEvent::Line {
                     stream: ProgressStream::Stderr,
-                    text: stripped.to_owned(),
-                    redraw: false,
+                    text: strip_ansi(text),
+                    redraw,
                 });
             }
         }
@@ -370,9 +376,6 @@ pub(crate) fn parse_event_sexp(line: &str) -> Option<ProgressEvent> {
             });
         }
         _ => {}
-    }
-    if crate::parsers::progress::is_channel_shadow_line(line) {
-        return Some(ProgressEvent::KnownBug(KnownBug::ChannelShadow74396));
     }
     Some(fallthrough(line))
 }
@@ -462,6 +465,30 @@ mod tests {
         match e {
             Some(ProgressEvent::Line { text, .. }) => {
                 assert_eq!(text, "warning: collision");
+            }
+            other => panic!("expected Line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_log_has_no_escape_codes() {
+        let e = parse_event_sexp(r#"(build-log 1 "\x1b;[31mred\x1b;[0m\n")"#);
+        match e {
+            Some(ProgressEvent::Line { text, redraw, .. }) => {
+                assert_eq!(text, "red");
+                assert!(!redraw);
+            }
+            other => panic!("expected Line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn carriage_return_redraws_the_line() {
+        let e = parse_event_sexp(r#"(build-log #f "substitute: 50.0%\r")"#);
+        match e {
+            Some(ProgressEvent::Line { text, redraw, .. }) => {
+                assert_eq!(text, "substitute: 50.0%");
+                assert!(redraw);
             }
             other => panic!("expected Line, got {other:?}"),
         }

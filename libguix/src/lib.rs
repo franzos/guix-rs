@@ -115,7 +115,7 @@ pub mod __test_support {
 
     use crate::error::GuixError;
     use crate::new_repl_cell;
-    use crate::operation::{spawn_operation_with, ExitClassifier, Operation};
+    use crate::operation::{spawn_operation_with, ExitClassifier, Operation, ShadowLine};
     use crate::pull::PullOps;
     use crate::system::SystemOps;
     use crate::Guix;
@@ -126,6 +126,11 @@ pub mod __test_support {
 
     pub fn pkexec_operation_from_command(cmd: Command) -> Result<Operation, GuixError> {
         spawn_operation_with(cmd, ExitClassifier::Pkexec)
+    }
+
+    pub fn repl_operation(guix: &Guix, module: &str, call: &str) -> Result<Operation, GuixError> {
+        let payload = crate::repl::op::status_payload(module, call);
+        crate::repl::op::spawn_repl_op(guix.binary_path(), &payload, ShadowLine::Ignore)
     }
 
     pub fn system_ops() -> SystemOps {

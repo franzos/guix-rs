@@ -2,7 +2,7 @@
 
 use crate::cmd::{guix_cmd, run_guix};
 use crate::error::GuixError;
-use crate::operation::{spawn_operation, Operation};
+use crate::operation::{spawn_operation, Operation, ShadowLine};
 use crate::parsers::recutils::{parse, parse_outputs, split_ws, Record};
 use crate::parsers::tsv;
 use crate::repl::scheme_string;
@@ -225,21 +225,21 @@ impl PackageOps {
         let mut argv: Vec<&str> = vec!["-i"];
         argv.extend(packages.iter().copied());
         let payload = crate::repl::op::build_package_payload(self.profile(), &argv)?;
-        crate::repl::op::spawn_repl_op(self.binary(), &payload)
+        crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
     }
 
     /// Removes one entry and installs another in a single transaction.
     pub fn swap(&self, remove: &str, install: &str) -> Result<Operation, GuixError> {
         let payload =
             crate::repl::op::build_package_payload(self.profile(), &swap_argv(remove, install))?;
-        crate::repl::op::spawn_repl_op(self.binary(), &payload)
+        crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
     }
 
     pub fn remove(&self, packages: &[&str]) -> Result<Operation, GuixError> {
         let mut argv: Vec<&str> = vec!["-r"];
         argv.extend(packages.iter().copied());
         let payload = crate::repl::op::build_package_payload(self.profile(), &argv)?;
-        crate::repl::op::spawn_repl_op(self.binary(), &payload)
+        crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
     }
 
     /// `regex = None` upgrades everything; `Some(re)` filters by name.
@@ -249,7 +249,7 @@ impl PackageOps {
             Some(r) => vec!["-u", r],
         };
         let payload = crate::repl::op::build_package_payload(self.profile(), &argv)?;
-        crate::repl::op::spawn_repl_op(self.binary(), &payload)
+        crate::repl::op::spawn_repl_op(self.binary(), &payload, ShadowLine::Ignore)
     }
 
     pub fn rollback(&self) -> Result<Operation, GuixError> {

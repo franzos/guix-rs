@@ -1,20 +1,57 @@
 //! REPL-native install/remove/upgrade ops, exercised via a fake-`guix` shim.
 
-// `ENV_LOCK` is held across `.await` on purpose — it serialises tests that
-// mutate `$GUIX_PROFILE`, which would otherwise race. The awaits don't
-// re-enter env-var code, so there's no deadlock risk.
-#![allow(clippy::await_holding_lock)]
-
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use libguix::{Guix, ProgressEvent};
+use libguix::{
+    __test_support::guix_with_binary, Guix, GuixError, KnownBug, Operation, ProgressEvent,
+};
 
-/// Serialise tests that mutate `$GUIX_PROFILE` — `Guix::discover`
-/// reads it on every call, and parallel tests racing on env vars
-/// resolve each other's fake-guix binaries.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+/// A fork while the script is open for writing makes its exec fail with ETXTBSY.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Keep the directory until the operation ends: `sh` reads the script as it runs.
+fn spawn_fake(
+    script: &str,
+    start: impl FnOnce(&Guix) -> Result<Operation, GuixError>,
+) -> (tempfile::TempDir, Operation) {
+    let _g = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("guix");
+    std::fs::write(&path, format!("#!/bin/sh\ncat > /dev/null\n{script}")).expect("write");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let op = start(&guix_with_binary(path)).expect("spawn");
+    (dir, op)
+}
+
+async fn drain(mut op: Operation) -> Vec<ProgressEvent> {
+    let drain_fut = async {
+        let mut out = Vec::new();
+        while let Some(batch) = op.events_mut().next().await {
+            out.extend(batch);
+        }
+        out
+    };
+    tokio::time::timeout(Duration::from_secs(15), drain_fut)
+        .await
+        .expect("drain timed out")
+}
+
+fn count_lines(events: &[ProgressEvent], needle: &str) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, ProgressEvent::Line { text, .. } if text.contains(needle)))
+        .count()
+}
+
+fn count_known_bugs(events: &[ProgressEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, ProgressEvent::KnownBug(KnownBug::ChannelShadow74396)))
+        .count()
+}
 
 /// Helper: drain events with a wall-clock deadline so a stuck pipe
 /// doesn't hang the test runner.
@@ -43,19 +80,7 @@ async fn drain_with_timeout(op: &mut libguix::Operation, total: Duration) -> Vec
 /// same way it does for pull.
 #[tokio::test(flavor = "multi_thread")]
 async fn install_fd3_pipe_carries_events() {
-    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().expect("tempdir");
-    let bin_dir = dir.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    let guix_path = bin_dir.join("guix");
-
-    let script = r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    echo "guix (Guix) 9999-01-01.00"
-    exit 0
-fi
-cat > /dev/null
-{
+    let script = r#"{
   printf '(build-started "/gnu/store/abc-hello.drv" "-" "x86_64-linux" "")\n'
   printf '(download-started "/gnu/store/hello-out" "https://ci/hello" "9999")\n'
   printf '(build-succeeded "/gnu/store/abc-hello.drv")\n'
@@ -63,53 +88,8 @@ cat > /dev/null
 } >&3
 exit 0
 "#;
-    std::fs::write(&guix_path, script).expect("write");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&guix_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&guix_path, perms).expect("chmod");
-    }
-
-    let old_profile = std::env::var_os("GUIX_PROFILE");
-    std::env::set_var("GUIX_PROFILE", dir.path());
-
-    let g = match Guix::discover().await {
-        Ok(g) => g,
-        Err(e) => {
-            if let Some(p) = old_profile {
-                std::env::set_var("GUIX_PROFILE", p);
-            } else {
-                std::env::remove_var("GUIX_PROFILE");
-            }
-            panic!("fake-guix discover failed: {e}");
-        }
-    };
-    assert_eq!(
-        g.binary(),
-        guix_path.as_path(),
-        "discover should resolve our fake guix"
-    );
-
-    let mut op = g.package().install(&["hello"]).expect("install");
-
-    let drain_fut = async {
-        let mut out = Vec::new();
-        while let Some(batch) = op.events_mut().next().await {
-            out.extend(batch);
-        }
-        out
-    };
-    let events = tokio::time::timeout(Duration::from_secs(15), drain_fut)
-        .await
-        .expect("drain timed out");
-
-    if let Some(p) = old_profile {
-        std::env::set_var("GUIX_PROFILE", p);
-    } else {
-        std::env::remove_var("GUIX_PROFILE");
-    }
+    let (_dir, op) = spawn_fake(script, |g| g.package().install(&["hello"]));
+    let events = drain(op).await;
 
     for e in &events {
         eprintln!("event: {e:?}");
@@ -151,43 +131,71 @@ exit 0
 }
 
 /// Validation: package names with control characters are rejected
-/// before the REPL is even spawned. Uses the fake-guix shim purely so
-/// `Guix::discover` succeeds; the spawn itself must short-circuit.
-#[tokio::test(flavor = "multi_thread")]
-async fn install_rejects_invalid_arg() {
-    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().expect("tempdir");
-    let bin_dir = dir.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    let guix_path = bin_dir.join("guix");
-    let script = r#"#!/bin/sh
-[ "$1" = "--version" ] && { echo "guix (Guix) 9999-01-01.00"; exit 0; }
-exit 1
-"#;
-    std::fs::write(&guix_path, script).expect("write");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&guix_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&guix_path, perms).expect("chmod");
-    }
-    let old_profile = std::env::var_os("GUIX_PROFILE");
-    std::env::set_var("GUIX_PROFILE", dir.path());
-
-    let g = Guix::discover().await.expect("discover");
-    let err = g
+/// before the REPL is even spawned.
+#[test]
+fn install_rejects_invalid_arg() {
+    let err = guix_with_binary("/nonexistent/fake-guix".into())
         .package()
         .install(&["bad\nname"])
         .err()
         .expect("must reject newline");
     let msg = err.to_string();
     assert!(msg.contains("invalid package name"), "got: {msg}");
+}
 
-    if let Some(p) = old_profile {
-        std::env::set_var("GUIX_PROFILE", p);
-    } else {
-        std::env::remove_var("GUIX_PROFILE");
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_byte_does_not_cut_off_stderr() {
+    let (_dir, op) = spawn_fake(r"printf 'bad \377 byte\nafter\n' >&2", |g| {
+        g.package().install(&["hello"])
+    });
+    let events = drain(op).await;
+    assert_eq!(count_lines(&events, "bad \u{fffd} byte"), 1, "{events:?}");
+    assert_eq!(count_lines(&events, "after"), 1, "{events:?}");
+}
+
+const STDERR_SHADOW: &str = "echo 'no code for module (some-channel mod)' >&2\nexit 1\n";
+const BUILD_LOG_SHADOW: &str = r#"printf '%s\n' '(build-log 1 "no code for module (some-channel mod)\n")' >&3
+exit 1
+"#;
+
+async fn assert_pull_reports_shadow(script: &str) {
+    let (_dir, op) = spawn_fake(script, |g| g.pull().user());
+    let events = drain(op).await;
+    assert_eq!(count_lines(&events, "no code for module"), 1, "{events:?}");
+    assert_eq!(count_known_bugs(&events), 1, "{events:?}");
+
+    let (_dir, op) = spawn_fake(script, |g| g.pull().user());
+    let err = op.await_completion().await.expect_err("pull must fail");
+    assert!(
+        matches!(err, GuixError::KnownBug(KnownBug::ChannelShadow74396)),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_stderr_shadow_line_is_a_known_bug() {
+    assert_pull_reports_shadow(STDERR_SHADOW).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_build_log_shadow_line_is_a_known_bug() {
+    assert_pull_reports_shadow(BUILD_LOG_SHADOW).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_shadow_line_is_not_a_known_bug() {
+    for script in [STDERR_SHADOW, BUILD_LOG_SHADOW] {
+        let (_dir, op) = spawn_fake(script, |g| g.package().install(&["hello"]));
+        let events = drain(op).await;
+        assert_eq!(count_lines(&events, "no code for module"), 1, "{events:?}");
+        assert_eq!(count_known_bugs(&events), 0, "{events:?}");
+
+        let (_dir, op) = spawn_fake(script, |g| g.package().install(&["hello"]));
+        let err = op.await_completion().await.expect_err("install must fail");
+        assert!(
+            matches!(err, GuixError::OperationFailed { code: 1, .. }),
+            "got {err:?}"
+        );
     }
 }
 
@@ -202,7 +210,6 @@ exit 1
 #[cfg(feature = "live-tests")]
 #[tokio::test(flavor = "multi_thread")]
 async fn install_spawns_against_real_guix() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = match Guix::discover().await {
         Ok(g) => g,
         Err(e) => {

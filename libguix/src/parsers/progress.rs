@@ -1,14 +1,11 @@
 //! Line-level parsers for streamed `guix` write-op output. Best-effort —
 //! unrecognised input falls through as [`ProgressEvent::Line`].
 
-use crate::types::{KnownBug, ProgressEvent, ProgressStream};
+use crate::types::{ProgressEvent, ProgressStream};
 
 pub(crate) fn parse_line(stream: ProgressStream, text: &str, redraw: bool) -> ProgressEvent {
     let trimmed = text.trim_end();
 
-    if let Some(evt) = parse_known_bug(trimmed) {
-        return evt;
-    }
     if let Some(evt) = parse_substitute(trimmed) {
         return evt;
     }
@@ -212,13 +209,6 @@ fn parse_dryrun_install_header(s: &str) -> Option<ProgressEvent> {
 
 /// Channel-shadow #74396. `await_completion` only escalates to
 /// `KnownBug` on non-zero exit, so a healthy-pull false positive is benign.
-fn parse_known_bug(s: &str) -> Option<ProgressEvent> {
-    if is_channel_shadow_line(s) {
-        return Some(ProgressEvent::KnownBug(KnownBug::ChannelShadow74396));
-    }
-    None
-}
-
 pub(crate) fn is_channel_shadow_line(s: &str) -> bool {
     let Some(idx) = s.find("no code for module ") else {
         return false;
@@ -405,25 +395,15 @@ mod tests {
 
     #[test]
     fn channel_shadow_matches_bare_line() {
-        let e = parse(
-            ProgressStream::Stderr,
-            "no code for module (some-channel mod)",
-        );
-        assert!(matches!(
-            e,
-            ProgressEvent::KnownBug(KnownBug::ChannelShadow74396)
+        assert!(is_channel_shadow_line(
+            "no code for module (some-channel mod)"
         ));
     }
 
     #[test]
     fn channel_shadow_matches_prefixed_line() {
-        let e = parse(
-            ProgressStream::Stderr,
-            "ice-9/boot-9.scm:1685:16: no code for module (px packages libguix)",
-        );
-        assert!(matches!(
-            e,
-            ProgressEvent::KnownBug(KnownBug::ChannelShadow74396)
+        assert!(is_channel_shadow_line(
+            "ice-9/boot-9.scm:1685:16: no code for module (px packages libguix)"
         ));
     }
 
@@ -437,11 +417,7 @@ mod tests {
             "",
         ];
         for c in cases {
-            let e = parse(ProgressStream::Stderr, c);
-            assert!(
-                !matches!(e, ProgressEvent::KnownBug(_)),
-                "false positive on {c:?}: {e:?}"
-            );
+            assert!(!is_channel_shadow_line(c), "false positive on {c:?}");
         }
     }
 

@@ -189,11 +189,14 @@ impl Repl {
                 // Guarded SIGINT handler — only raises while %guix-rs-in-eval?
                 // is #t. See NOTES.md "SIGINT cancellation".
                 //
+                // lexpr only reads the R6RS form of `\x…;` string escapes.
+                //
                 // We also pre-allocate the `libguix-rs` persistent
                 // namespace here so persistent-mode evals can target it
                 // immediately. The helper scripts are primed into it right
                 // after the init reply (see below).
                 let init = "(begin \
+                            (read-enable 'r6rs-hex-escapes) \
                             (define %guix-rs-in-eval? #f) \
                             (define %libguix-rs-module \
                               (let ((m (make-module))) \
@@ -293,6 +296,8 @@ impl Repl {
         Ok(())
     }
 
+    /// String literals in `form` are read with `r6rs-hex-escapes` on
+    /// (`"\xa0;"`, not `"\xa0"`). The option is off while the form runs.
     pub async fn eval(&self, form: &str) -> Result<lexpr::Value, GuixError> {
         self.eval_with_modules(&[], form).await
     }
@@ -511,9 +516,9 @@ fn wrap_expr(mode: EvalMode, modules: &[String], form: &str) -> String {
                 (lambda (e) (list 'exception (object->string e))) \
                 (lambda () \
                   (dynamic-wind \
-                    (lambda () (set! %guix-rs-in-eval? #t)) \
+                    (lambda () (read-disable 'r6rs-hex-escapes) (set! %guix-rs-in-eval? #t)) \
                     (lambda () (eval '{form} m)) \
-                    (lambda () (set! %guix-rs-in-eval? #f)))) \
+                    (lambda () (set! %guix-rs-in-eval? #f) (read-enable 'r6rs-hex-escapes)))) \
                 #:unwind? #t))",
         module_expr = module_expr,
         imports = imports,
@@ -670,6 +675,19 @@ mod tests {
             weh < dw,
             "dynamic-wind must be inside with-exception-handler: {w}"
         );
+    }
+
+    #[test]
+    fn wrap_expr_disables_hex_escapes_while_the_form_runs() {
+        let w = wrap_expr(EvalMode::Fresh, &[], "(+ 1 2)");
+        let disable = w
+            .find("(read-disable 'r6rs-hex-escapes)")
+            .expect("disable in wrapper");
+        let form = w.find("(eval '(+ 1 2) m)").expect("form in wrapper");
+        let enable = w
+            .find("(read-enable 'r6rs-hex-escapes)")
+            .expect("enable in wrapper");
+        assert!(disable < form && form < enable, "{w}");
     }
 
     /// Regression: `'(FORM)` makes eval apply a literal — must be `'FORM`.

@@ -4,7 +4,7 @@
 #![cfg(feature = "live-tests")]
 
 use futures_util::StreamExt;
-use libguix::{Guix, ProgressEvent, DEFAULT_SEARCH_LIMIT};
+use libguix::{Guix, GuixError, ProgressEvent, DEFAULT_SEARCH_LIMIT};
 
 #[tokio::test]
 async fn discover_and_search_hello() {
@@ -356,6 +356,32 @@ async fn install_hello_into_temp_profile() {
         installed.iter().any(|p| p.name == "hello"),
         "hello not in temp-profile install list: {installed:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_install_reports_failure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let g = Guix::discover()
+        .await
+        .expect("discover")
+        .with_profile(tmp.path().join("profile"));
+
+    let err = g
+        .package()
+        .install(&["no-such-package-zzzz"])
+        .expect("spawn install")
+        .await_completion()
+        .await
+        .expect_err("install must fail");
+    match err {
+        GuixError::OperationFailed { stderr_tail, .. } => {
+            assert!(
+                stderr_tail.contains("no-such-package-zzzz"),
+                "{stderr_tail}"
+            );
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
 }
 
 /// Install then remove `hello`. After both ops, `list_generations` should
