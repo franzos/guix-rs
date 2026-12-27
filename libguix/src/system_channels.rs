@@ -6,7 +6,8 @@
 
 use std::path::Path;
 
-use crate::parsers::sexp::parse_channels_list;
+use crate::channels::ChannelsError;
+use crate::parsers::sexp::parse_channels;
 use crate::types::Channel;
 
 pub const DEFAULT_ETC_CHANNELS: &str = "/etc/guix/channels.scm";
@@ -21,17 +22,25 @@ pub enum BaselineSource {
     Defaults,
 }
 
-/// The system baseline channel set. `channels` is empty for `Defaults`.
+/// The system baseline channel set. `channels` is empty for `Defaults`, and
+/// for an `/etc` file whose channels can't be parsed.
 /// Provenance channels have their commit pins stripped so they track
 /// their branch once materialized into a user file.
 #[derive(Debug, Clone)]
 pub struct SystemBaseline {
     pub channels: Vec<Channel>,
     pub source: BaselineSource,
+    /// Text of the `/etc` file; set whenever `source` is `Etc`.
+    pub etc_source: Option<String>,
 }
 
 impl SystemBaseline {
-    pub async fn read(etc_override: Option<&Path>, provenance_override: Option<&Path>) -> Self {
+    /// Fails when `/etc` exists but can't be read, so an edit never builds
+    /// on the wrong baseline.
+    pub async fn read(
+        etc_override: Option<&Path>,
+        provenance_override: Option<&Path>,
+    ) -> Result<Self, ChannelsError> {
         let etc = etc_override
             .map(Path::to_path_buf)
             .unwrap_or_else(|| DEFAULT_ETC_CHANNELS.into());
@@ -43,30 +52,34 @@ impl SystemBaseline {
         // mirrors ChannelsFile::read and avoids tokio's fs feature.
         tokio::task::spawn_blocking(move || {
             // 1. /etc: already branch-only, introductions intact. Verbatim.
-            if let Some(chans) = read_channels_file(&etc) {
-                return SystemBaseline {
-                    channels: chans,
-                    source: BaselineSource::Etc,
-                };
+            match std::fs::read_to_string(&etc) {
+                Ok(raw) => {
+                    return Ok(SystemBaseline {
+                        channels: parse_channels(&raw).unwrap_or_default(),
+                        source: BaselineSource::Etc,
+                        etc_source: Some(raw),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ChannelsError::Io(e)),
             }
             // 2. Provenance: commit-pinned, strip commits to track branches.
             if let Some(chans) = read_channels_file(&prov) {
-                return SystemBaseline {
+                return Ok(SystemBaseline {
                     channels: chans.into_iter().map(Channel::without_commit).collect(),
                     source: BaselineSource::Provenance,
-                };
+                    etc_source: None,
+                });
             }
             // 3. Neither present: foreign distro / upstream Guix.
-            SystemBaseline {
+            Ok(SystemBaseline {
                 channels: Vec::new(),
                 source: BaselineSource::Defaults,
-            }
+                etc_source: None,
+            })
         })
         .await
-        .unwrap_or(SystemBaseline {
-            channels: Vec::new(),
-            source: BaselineSource::Defaults,
-        })
+        .map_err(|e| ChannelsError::Internal(format!("read task panicked: {e}")))?
     }
 
     /// True when `/etc` supplies the baseline, so deleting the user file
@@ -84,7 +97,5 @@ impl SystemBaseline {
 /// when the file is missing or unparseable (caller falls through).
 fn read_channels_file(path: &Path) -> Option<Vec<Channel>> {
     let raw = std::fs::read_to_string(path).ok()?;
-    parse_channels_list(&raw)
-        .ok()
-        .map(crate::parsers::sexp::ChannelsList::into_channels)
+    parse_channels(&raw).ok()
 }

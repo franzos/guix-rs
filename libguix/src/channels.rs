@@ -12,8 +12,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::GuixError;
-use crate::parsers::sexp::{parse_channels_list, ChannelsList};
+use crate::parsers::sexp::{channels_list_is_literal, parse_channels_list, ChannelsList};
 use crate::repl::{scheme_string, Repl};
+use crate::system_channels::SystemBaseline;
 use crate::types::Channel;
 
 /// The error surface for channels ops — distinct from `GuixError` so the
@@ -55,6 +56,9 @@ pub enum ChannelsError {
     #[error("invalid {field}: {reason}")]
     Invalid { field: String, reason: String },
 
+    #[error("the system's channels.scm can't be extended here: {message}")]
+    SystemNotEditable { message: String },
+
     #[error("channels.scm not found at {path}")]
     FileNotFound { path: PathBuf },
 
@@ -73,6 +77,17 @@ fn line_col_suffix(line: Option<u32>, column: Option<u32>) -> String {
         (Some(l), Some(c)) => format!(" at {l}:{c}"),
         (Some(l), None) => format!(" at line {l}"),
         _ => String::new(),
+    }
+}
+
+fn parse_error(e: GuixError) -> ChannelsError {
+    match e {
+        GuixError::Parse(message) => ChannelsError::ParseError {
+            message,
+            line: None,
+            column: None,
+        },
+        other => ChannelsError::Guix(other),
     }
 }
 
@@ -111,14 +126,7 @@ impl ChannelsFile {
             }
             Err(e) => return Err(ChannelsError::Io(e)),
         };
-        let list = parse_channels_list(&raw).map_err(|e| match e {
-            GuixError::Parse(msg) => ChannelsError::ParseError {
-                message: msg,
-                line: None,
-                column: None,
-            },
-            other => ChannelsError::Guix(other),
-        })?;
+        let list = parse_channels_list(&raw).map_err(parse_error)?;
 
         let is_store_managed = resolves_into_store(&path);
 
@@ -138,14 +146,7 @@ impl ChannelsFile {
             None => default_path()?,
         };
         let raw = "(cons* %default-channels)".to_string();
-        let list = parse_channels_list(&raw).map_err(|e| match e {
-            GuixError::Parse(msg) => ChannelsError::ParseError {
-                message: msg,
-                line: None,
-                column: None,
-            },
-            other => ChannelsError::Guix(other),
-        })?;
+        let list = parse_channels_list(&raw).map_err(parse_error)?;
         let is_store_managed = resolves_into_store(&path);
         Ok(ChannelsFile {
             path,
@@ -157,31 +158,27 @@ impl ChannelsFile {
 
     /// Seeds an in-memory `channels.scm` from the system baseline so the
     /// user's first custom channel layers on top of the system channels
-    /// instead of shadowing them. Empty baseline falls back to the plain
-    /// `(cons* %default-channels)` seed (foreign distro / upstream Guix).
+    /// instead of shadowing them. An `/etc` file is taken verbatim, because
+    /// parsing drops variables and `%default-channels`. Empty baseline falls
+    /// back to the plain `(cons* %default-channels)` seed (foreign distro /
+    /// upstream Guix).
     pub fn seed_with_baseline(
         path_override: Option<&Path>,
-        baseline: &crate::system_channels::SystemBaseline,
+        baseline: &SystemBaseline,
     ) -> Result<Self, ChannelsError> {
-        if baseline.channels.is_empty() {
+        if baseline.etc_source.is_none() && baseline.channels.is_empty() {
             return Self::seed(path_override);
         }
         let path = match path_override {
             Some(p) => p.to_path_buf(),
             None => default_path()?,
         };
-        let mut raw = String::from("(list");
-        for c in &baseline.channels {
-            raw.push(' ');
-            raw.push_str(&channel_to_sexp(c));
-        }
-        raw.push(')');
+        let raw = baseline.etc_source.clone().unwrap_or_else(|| {
+            let channels: Vec<_> = baseline.channels.iter().map(channel_to_sexp).collect();
+            format!("(list {})", channels.join(" "))
+        });
         let list = parse_channels_list(&raw).map_err(|e| match e {
-            GuixError::Parse(msg) => ChannelsError::ParseError {
-                message: msg,
-                line: None,
-                column: None,
-            },
+            GuixError::Parse(message) => ChannelsError::SystemNotEditable { message },
             other => ChannelsError::Guix(other),
         })?;
         let is_store_managed = resolves_into_store(&path);
@@ -191,6 +188,51 @@ impl ChannelsFile {
             raw,
             is_store_managed,
         })
+    }
+
+    /// The current file, read from disk. When it doesn't exist, an add
+    /// starts from the system baseline and a removal fails.
+    pub async fn read_for_edit(
+        path_override: Option<&Path>,
+        baseline: &SystemBaseline,
+        op: &ChannelOp,
+    ) -> Result<Self, ChannelsError> {
+        match (Self::read(path_override).await, op) {
+            (Err(ChannelsError::FileNotFound { .. }), ChannelOp::AddChannel(_)) => {
+                Self::seed_with_baseline(path_override, baseline)
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// Writes the source that `apply` returned for `op` and reads it back.
+    /// Returns `None` when a removal left only channels that `/etc` supplies
+    /// as well: the file is then deleted, and `guix pull` uses `/etc`. An
+    /// `overridden` path is never deleted, since that fallback only applies
+    /// to the default one.
+    pub async fn commit_edit(
+        &self,
+        op: &ChannelOp,
+        new_source: &str,
+        baseline: &SystemBaseline,
+        overridden: bool,
+    ) -> Result<Option<Self>, ChannelsError> {
+        let list = parse_channels_list(new_source).map_err(parse_error)?;
+        let only_system = !overridden
+            && matches!(op, ChannelOp::RemoveChannelByName(_))
+            && baseline.etc_present()
+            && channels_list_is_literal(new_source)
+            && list
+                .channels()
+                .iter()
+                .all(|c| baseline.channels.contains(c));
+
+        self.write_atomic(new_source).await?;
+        if only_system {
+            std::fs::remove_file(&self.path)?;
+            return Ok(None);
+        }
+        Self::read(Some(&self.path)).await.map(Some)
     }
 
     /// `false` when the file resolves into `/gnu/store/...` — those are
@@ -252,6 +294,12 @@ impl ChannelsFile {
     fn preflight(&self, op: &ChannelOp) -> Result<(), ChannelsError> {
         match op {
             ChannelOp::AddChannel(ch) => {
+                // In a `cons*` file it would replace Guix itself.
+                if ch.name == "guix" {
+                    return Err(ChannelsError::UnsupportedOp {
+                        op: "add `guix` channel".into(),
+                    });
+                }
                 if !is_valid_channel_name(&ch.name) {
                     return Err(ChannelsError::InvalidName {
                         name: ch.name.clone(),
@@ -271,11 +319,9 @@ impl ChannelsFile {
                 Ok(())
             }
             ChannelOp::RemoveChannelByName(name) => {
-                // `guix` comes from `%default-channels` in WithDefaults
-                // form and isn't enumerated in the file; in Explicit
-                // form it's a regular entry but removing it would break
-                // the user's setup. Refuse both shapes.
-                if name == "guix" {
+                // An explicit list has no other source of Guix; next to
+                // `%default-channels` a `guix` entry is an extra.
+                if name == "guix" && matches!(self.list, ChannelsList::Explicit(_)) {
                     return Err(ChannelsError::UnsupportedOp {
                         op: "remove `guix` channel".into(),
                     });
@@ -288,16 +334,19 @@ impl ChannelsFile {
         }
     }
 
-    /// Atomic write — refuses store-managed paths and symlinks. Writes a
-    /// random-named tempfile in the same dir, fsyncs it, copies the
-    /// current file to `.bak`, renames the tempfile over the target,
-    /// then fsyncs the parent.
+    /// Atomic write — refuses store-managed paths and symlinks. Creates the
+    /// parent dir if it's missing, writes a random-named tempfile in it,
+    /// fsyncs it, copies the current file to `.bak`, renames the tempfile
+    /// over the target, then fsyncs the parent.
     ///
     /// Symlinks at `path` are rejected so dotfile setups that pin
     /// `channels.scm` from a config repo aren't silently broken.
     ///
     /// Each successful write overwrites the previous `.bak` — callers
     /// who need a session-pristine snapshot must capture it themselves.
+    /// When there is no current file, an existing `.bak` is renamed to
+    /// `.bak.1`. An existing file keeps its mode, a new one follows the
+    /// umask.
     pub async fn write_atomic(&self, content: &str) -> Result<(), ChannelsError> {
         if self.is_store_managed {
             return Err(ChannelsError::StoreManaged {
@@ -311,10 +360,11 @@ impl ChannelsFile {
         tokio::task::spawn_blocking(move || -> Result<(), ChannelsError> {
             use std::fs;
             use std::io::Write as _;
+            use std::os::unix::fs::PermissionsExt as _;
 
             // `symlink_metadata` doesn't follow the link; replacing a
             // dotfiles-pinned `channels.scm` would silently break it.
-            match fs::symlink_metadata(&path) {
+            let permissions = match fs::symlink_metadata(&path) {
                 Ok(md) if md.file_type().is_symlink() => {
                     return Err(ChannelsError::Invalid {
                         field: "path".into(),
@@ -324,10 +374,12 @@ impl ChannelsFile {
                         ),
                     });
                 }
-                Ok(_) | Err(_) => {} // regular file, missing → proceed
-            }
+                Ok(md) => Some(md.permissions()),
+                Err(_) => None,
+            };
 
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent).map_err(ChannelsError::Io)?;
 
             // Random suffix avoids fixed-name `EEXIST` from a crashed
             // prior run and defeats same-uid pre-creation DoS.
@@ -335,8 +387,15 @@ impl ChannelsFile {
                 tempfile::Builder::new()
                     .prefix(".channels.")
                     .suffix(".scm.tmp")
+                    .permissions(fs::Permissions::from_mode(0o666))
                     .tempfile_in(parent)
                     .map_err(ChannelsError::Io)?;
+            if let Some(permissions) = permissions {
+                named
+                    .as_file()
+                    .set_permissions(permissions)
+                    .map_err(ChannelsError::Io)?;
+            }
             named.write_all(content.as_bytes()).map_err(ChannelsError::Io)?;
             named.as_file().sync_all().map_err(ChannelsError::Io)?;
 
@@ -344,7 +403,15 @@ impl ChannelsFile {
             // between steps. Missing source means first-time write.
             match fs::copy(&path, &bak_path) {
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // An older `.bak` isn't the previous version of this file.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::rename(&bak_path, bak_path.with_extension("bak.1")) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(ChannelsError::Io(e));
+                        }
+                        _ => {}
+                    }
+                }
                 Err(e) => return Err(ChannelsError::Io(e)),
             }
 
@@ -878,12 +945,13 @@ mod tests {
 
     #[test]
     fn seed_with_empty_baseline_matches_plain_seed() {
-        use crate::system_channels::{BaselineSource, SystemBaseline};
+        use crate::system_channels::BaselineSource;
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("channels.scm");
         let baseline = SystemBaseline {
             channels: Vec::new(),
             source: BaselineSource::Defaults,
+            etc_source: None,
         };
         let cf = ChannelsFile::seed_with_baseline(Some(&p), &baseline).expect("seed");
         assert_eq!(cf.raw, "(cons* %default-channels)");
@@ -892,7 +960,7 @@ mod tests {
 
     #[test]
     fn seed_with_baseline_materializes_channels() {
-        use crate::system_channels::{BaselineSource, SystemBaseline};
+        use crate::system_channels::BaselineSource;
         let dir = tempfile::tempdir().expect("tempdir");
         let p = dir.path().join("channels.scm");
         let baseline = SystemBaseline {
@@ -914,7 +982,8 @@ mod tests {
                     introduction_fingerprint: None,
                 },
             ],
-            source: BaselineSource::Etc,
+            source: BaselineSource::Provenance,
+            etc_source: None,
         };
         let cf = ChannelsFile::seed_with_baseline(Some(&p), &baseline).expect("seed");
         // Round-trips through our own parser as two custom channels.

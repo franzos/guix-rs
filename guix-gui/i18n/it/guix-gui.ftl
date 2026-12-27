@@ -47,7 +47,6 @@ app-bootstrap-help =
     Dopodiché questo pulsante funzionerà per gli aggiornamenti successivi.
 app-set-source-config-first = Imposta prima il percorso della configurazione sorgente nella scheda Sistema.
 app-op-start-failed = Avvio dell'operazione non riuscito: { $error }
-app-restore-panicked = Il task di ripristino è andato in panic: { $detail }
 app-restore-failed = Ripristino non riuscito: { $detail }
 app-discovery-client-failed = Client di rilevamento non riuscito: { $detail }
 

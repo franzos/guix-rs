@@ -51,7 +51,6 @@ app-bootstrap-help =
     After that, this button will work for subsequent updates.
 app-set-source-config-first = Set the source config path on the System tab first.
 app-op-start-failed = Failed to start op: { $error }
-app-restore-panicked = Restore task panicked: { $detail }
 app-restore-failed = Restore failed: { $detail }
 app-discovery-client-failed = Discovery client failed: { $detail }
 

@@ -4,9 +4,11 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use libguix::{Channel, ChannelOp, ChannelsError, ChannelsFile, ChannelsList};
+use libguix::{
+    Channel, ChannelOp, ChannelsError, ChannelsFile, ChannelsList, Repl, SystemBaseline,
+};
 
 fn fixture(name: &str) -> PathBuf {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -139,46 +141,6 @@ async fn is_writable_true_for_plain_tempdir_file() {
     let (_dir, path) = copy_to_tempdir("list-three.scm");
     let cf = ChannelsFile::read(Some(&path)).await.expect("read");
     assert!(cf.is_writable(), "tempdir file should be writable");
-}
-
-/// Store-managed channels.scm files surface as `is_writable == false`.
-/// We can't create `/gnu/store/...` in a test, but we can symlink a
-/// real fixture *through* a path inside the tempdir that is itself a
-/// symlink pointing at `/gnu/store/...`. Since the actual file at the
-/// store target doesn't exist, we route around by pre-staging real
-/// content at the link source and pointing the link at a fake store
-/// path — `is_writable` only consults `read_link`, not the target's
-/// existence. The dangling read is caught here so we exercise the
-/// detector even on hosts without `/gnu/store/`.
-#[cfg(unix)]
-#[tokio::test]
-async fn is_writable_false_for_symlink_into_store() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let link = dir.path().join("channels.scm");
-    symlink(
-        "/gnu/store/00000000000000000000000000000000-channels/channels.scm",
-        &link,
-    )
-    .expect("symlink");
-
-    // Dangling link: `read` fails, but the link target is what
-    // `is_writable` consults — verify the prefix detector directly.
-    let target = std::fs::read_link(&link).expect("read_link");
-    assert!(target.to_string_lossy().starts_with("/gnu/store/"));
-
-    // Read the ChannelsFile via a *non-dangling* link that points to a
-    // real fixture but whose target string is store-prefixed in
-    // appearance — we stage a copy at the link location and then
-    // replace it with a link. To exercise `is_writable() == false`
-    // we'd need a real store path. Instead, exercise the negative
-    // (writable) path here and trust the unit test above that
-    // `resolves_into_store` returns `true` for the `/gnu/store/` prefix.
-    let real = dir.path().join("real.scm");
-    std::fs::copy(fixture("list-three.scm"), &real).expect("copy");
-    let cf = ChannelsFile::read(Some(&real)).await.expect("read real");
-    assert!(cf.is_writable(), "regular file must be writable");
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +305,7 @@ async fn add_channel_duplicate_name_rejected_in_preflight() {
     // Valid introduction so pre-flight reaches the duplicate-name check
     // rather than tripping field validation first.
     let dup = Channel {
-        name: "guix".into(),
+        name: "nonguix".into(),
         url: "https://example/guix.git".into(),
         branch: None,
         commit: None,
@@ -360,7 +322,7 @@ async fn add_channel_duplicate_name_rejected_in_preflight() {
         .await
         .expect_err("expected duplicate-name");
     assert!(
-        matches!(err, ChannelsError::DuplicateName { ref name } if name == "guix"),
+        matches!(err, ChannelsError::DuplicateName { ref name } if name == "nonguix"),
         "wrong error: {err:?}"
     );
 }
@@ -664,9 +626,10 @@ async fn write_atomic_creates_bak_and_renames() {
     let bak_content = std::fs::read_to_string(&bak).expect("read bak");
     assert_eq!(bak_content, original, ".bak preserves prior content");
 
-    // No stray `.tmp`.
-    let tmp = path.with_extension("scm.tmp");
-    assert!(!tmp.exists(), ".tmp should have been renamed away");
+    assert_eq!(
+        entries(path.parent().expect("parent")),
+        ["channels.scm", "channels.scm.bak"]
+    );
 }
 
 #[cfg(unix)]
@@ -731,4 +694,471 @@ async fn add_channel_without_introduction_rejected_in_preflight() {
         matches!(err, ChannelsError::MissingIntroduction { .. }),
         "wrong error: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn write_atomic_creates_missing_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(".config/guix/channels.scm");
+    let cf = ChannelsFile::seed(Some(&path)).expect("seed");
+
+    cf.write_atomic("(cons* %default-channels)\n")
+        .await
+        .expect("write");
+
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read back"),
+        "(cons* %default-channels)\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Edits against a user file and a system baseline.
+// ---------------------------------------------------------------------------
+
+const PANTHERX: &str = r#"(channel (name 'pantherx) (url "https://codeberg.org/gofranz/panther.git") (branch "master") (introduction (make-channel-introduction "54b4056ac571611892c743b65f4c47dc298c49da" (openpgp-fingerprint "A36A D41E ECC7 A871 1003 5D24 524F EB1A 9D33 C9CB"))))"#;
+const GUIX: &str =
+    r#"(channel (name 'guix) (url "https://git.guix.gnu.org/guix.git") (branch "master"))"#;
+const GUIX_PINNED: &str = r#"(channel (name 'guix) (url "https://git.guix.gnu.org/guix.git") (branch "master") (commit "2983d36030ba74037667b28012c76d4bf35e459f"))"#;
+const OWN: &str = r#"(channel (name 'own) (url "https://example.org/own.git"))"#;
+
+const RAW_ETC: &str = r#";; Maintained by hand.
+(define %pantherx-introduction
+  (make-channel-introduction
+   "54b4056ac571611892c743b65f4c47dc298c49da"
+   (openpgp-fingerprint
+    "A36A D41E ECC7 A871 1003  5D24 524F EB1A 9D33 C9CB")))
+
+(cons* (channel
+        (name 'pantherx)
+        (url "https://codeberg.org/gofranz/panther.git")
+        (introduction %pantherx-introduction))
+       %default-channels)
+"#;
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    baseline: SystemBaseline,
+}
+
+async fn setup(etc: Option<&str>, user: Option<&str>) -> Setup {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let etc_path = dir.path().join("etc.scm");
+    if let Some(etc) = etc {
+        std::fs::write(&etc_path, etc).expect("write etc");
+    }
+    let path = dir.path().join("channels.scm");
+    if let Some(user) = user {
+        std::fs::write(&path, user).expect("write user");
+    }
+    let baseline = SystemBaseline::read(Some(&etc_path), Some(&dir.path().join("none.scm")))
+        .await
+        .expect("baseline");
+    Setup {
+        _dir: dir,
+        path,
+        baseline,
+    }
+}
+
+async fn edit(
+    repl: &Repl,
+    path: &Path,
+    baseline: &SystemBaseline,
+    op: ChannelOp,
+) -> Result<Option<ChannelsFile>, ChannelsError> {
+    let file = ChannelsFile::read_for_edit(Some(path), baseline, &op).await?;
+    let new_source = file.apply(repl, op.clone()).await?;
+    ChannelsFile::validate(repl, &new_source).await?;
+    file.commit_edit(&op, &new_source, baseline, false).await
+}
+
+fn remove(name: &str) -> ChannelOp {
+    ChannelOp::RemoveChannelByName(name.into())
+}
+
+#[tokio::test]
+async fn add_guix_is_refused() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let user = "(cons* %default-channels)";
+    let s = setup(None, Some(user)).await;
+    let guix = Channel {
+        name: "guix".into(),
+        ..synthesised_channel()
+    };
+
+    let err = edit(&repl, &s.path, &s.baseline, ChannelOp::AddChannel(guix))
+        .await
+        .expect_err("expected refusal");
+
+    assert!(
+        matches!(err, ChannelsError::UnsupportedOp { .. }),
+        "wrong error: {err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&s.path).expect("read"), user);
+}
+
+#[tokio::test]
+async fn extra_guix_can_be_removed_from_a_cons_file() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let user = format!("(cons* {OWN} {GUIX} %default-channels)");
+    let s = setup(None, Some(&user)).await;
+
+    let file = edit(&repl, &s.path, &s.baseline, remove("guix"))
+        .await
+        .expect("remove")
+        .expect("file kept");
+
+    assert_eq!(names(&file), ["own"]);
+    assert!(file.raw.contains("%default-channels"), "{}", file.raw);
+}
+
+fn names(file: &ChannelsFile) -> Vec<&str> {
+    file.list
+        .channels()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn seed_uses_the_raw_etc_text() {
+    let s = setup(Some(RAW_ETC), None).await;
+    let op = ChannelOp::AddChannel(synthesised_channel());
+
+    let file = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+        .await
+        .expect("seed");
+
+    assert_eq!(file.raw, RAW_ETC);
+    assert!(!s.path.exists(), "seeding must not write");
+}
+
+#[tokio::test]
+async fn add_to_raw_baseline_keeps_variable_and_defaults() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let s = setup(Some(RAW_ETC), None).await;
+
+    let file = edit(
+        &repl,
+        &s.path,
+        &s.baseline,
+        ChannelOp::AddChannel(synthesised_channel()),
+    )
+    .await
+    .expect("add")
+    .expect("file written");
+
+    assert_eq!(names(&file), ["pantherx", "panther-test"]);
+    let words = file.raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        ";; Maintained by hand.",
+        "(define %pantherx-introduction",
+        "(introduction %pantherx-introduction)",
+        "%default-channels)",
+    ] {
+        assert!(words.contains(needle), "`{needle}` lost:\n{}", file.raw);
+    }
+}
+
+#[tokio::test]
+async fn add_to_bare_default_channels() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let s = setup(Some(";; Upstream only.\n%default-channels\n"), None).await;
+
+    let file = edit(
+        &repl,
+        &s.path,
+        &s.baseline,
+        ChannelOp::AddChannel(synthesised_channel()),
+    )
+    .await
+    .expect("add")
+    .expect("file written");
+
+    assert!(matches!(file.list, ChannelsList::WithDefaults(_)));
+    assert_eq!(names(&file), ["panther-test"]);
+    assert!(file.raw.contains(";; Upstream only."), "{}", file.raw);
+}
+
+#[tokio::test]
+async fn append_style_etc_is_refused() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let s = setup(
+        Some(&format!("(append (list {PANTHERX}) %default-channels)")),
+        None,
+    )
+    .await;
+
+    let err = edit(
+        &repl,
+        &s.path,
+        &s.baseline,
+        ChannelOp::AddChannel(synthesised_channel()),
+    )
+    .await
+    .expect_err("expected refusal");
+
+    assert!(
+        matches!(err, ChannelsError::SystemNotEditable { .. }),
+        "wrong error: {err:?}"
+    );
+    assert!(!s.path.exists(), "nothing may be written");
+}
+
+#[tokio::test]
+async fn read_for_edit_sees_outside_changes() {
+    let s = setup(None, Some(&format!("(list {GUIX} {OWN})"))).await;
+    let op = remove("own");
+    let outside = format!("(list {GUIX} {OWN} {PANTHERX})");
+    std::fs::write(&s.path, &outside).expect("outside edit");
+
+    let file = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+        .await
+        .expect("read");
+    assert_eq!(file.raw, outside);
+
+    std::fs::remove_file(&s.path).expect("outside delete");
+    let err = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+        .await
+        .expect_err("nothing to remove from");
+    assert!(
+        matches!(err, ChannelsError::FileNotFound { .. }),
+        "wrong error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pinned_guix_keeps_the_file() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let s = setup(
+        Some(&format!("(list {PANTHERX} {GUIX})")),
+        Some(&format!("(list {PANTHERX} {GUIX_PINNED} {OWN})")),
+    )
+    .await;
+
+    let file = edit(&repl, &s.path, &s.baseline, remove("own"))
+        .await
+        .expect("remove")
+        .expect("file kept");
+
+    assert_eq!(names(&file), ["pantherx", "guix"]);
+    assert!(file
+        .raw
+        .contains("2983d36030ba74037667b28012c76d4bf35e459f"));
+}
+
+#[tokio::test]
+async fn system_only_file_is_removed_with_backup() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let user = format!("(list {PANTHERX} {GUIX} {OWN})");
+    let s = setup(Some(&format!("(list {PANTHERX} {GUIX})")), Some(&user)).await;
+
+    let file = edit(&repl, &s.path, &s.baseline, remove("own"))
+        .await
+        .expect("remove");
+
+    assert!(file.is_none());
+    assert!(!s.path.exists());
+    assert_eq!(
+        std::fs::read_to_string(s.path.with_extension("scm.bak")).expect("backup"),
+        user
+    );
+}
+
+#[tokio::test]
+async fn unparsed_element_keeps_the_file() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let etc = format!("(list {PANTHERX} {GUIX})");
+    let pin = GUIX_PINNED.replace("\"2983d36030ba74037667b28012c76d4bf35e459f\"", "%pin");
+    for user in [
+        format!("(define %extra {OWN})\n(list {PANTHERX} {GUIX} %extra {OWN})"),
+        format!("(define %pin \"2983d36\")\n(list {PANTHERX} {pin} {OWN})"),
+    ] {
+        let s = setup(Some(&etc), Some(&user)).await;
+
+        let file = edit(&repl, &s.path, &s.baseline, remove("own"))
+            .await
+            .expect("remove")
+            .unwrap_or_else(|| panic!("file deleted: {user}"));
+
+        assert_eq!(names(&file), ["pantherx", "guix"]);
+        assert!(
+            file.raw.contains("%extra)") || file.raw.contains("(commit %pin)"),
+            "variable lost:\n{}",
+            file.raw
+        );
+    }
+}
+
+#[tokio::test]
+async fn unparsable_result_is_not_written() {
+    let user = format!("(list {GUIX} {OWN})");
+    let s = setup(None, Some(&user)).await;
+    let op = remove("own");
+    let file = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+        .await
+        .expect("read");
+
+    let err = file
+        .commit_edit(&op, "(append (list) %default-channels)", &s.baseline, false)
+        .await
+        .expect_err("expected refusal");
+
+    assert!(
+        matches!(err, ChannelsError::ParseError { .. }),
+        "wrong error: {err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&s.path).expect("read"), user);
+    assert!(!s.path.with_extension("scm.bak").exists());
+}
+
+#[tokio::test]
+async fn files_without_a_channels_form_are_refused() {
+    let op = ChannelOp::AddChannel(synthesised_channel());
+    for body in ["", ";; nothing here\n"] {
+        let s = setup(Some(body), None).await;
+        let err = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+            .await
+            .expect_err("system file has no channels form");
+        assert!(
+            matches!(err, ChannelsError::SystemNotEditable { .. }),
+            "wrong error: {err:?}"
+        );
+
+        let s = setup(None, Some(body)).await;
+        let err = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+            .await
+            .expect_err("user file has no channels form");
+        assert!(
+            matches!(err, ChannelsError::ParseError { .. }),
+            "wrong error: {err:?}"
+        );
+    }
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn overridden_file_is_never_deleted() {
+    let system = format!("(list {PANTHERX} {GUIX})");
+    let s = setup(
+        Some(&system),
+        Some(&format!("(list {PANTHERX} {GUIX} {OWN})")),
+    )
+    .await;
+    let op = remove("own");
+    let file = ChannelsFile::read_for_edit(Some(&s.path), &s.baseline, &op)
+        .await
+        .expect("read");
+
+    let file = file
+        .commit_edit(&op, &system, &s.baseline, true)
+        .await
+        .expect("commit")
+        .expect("file kept");
+
+    assert_eq!(names(&file), ["pantherx", "guix"]);
+    assert!(s.path.exists());
+}
+
+#[tokio::test]
+async fn first_write_does_not_offer_an_old_backup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("channels.scm");
+    let cf = ChannelsFile::seed(Some(&path)).expect("seed");
+    std::fs::write(cf.backup_path(), "(list)").expect("write bak");
+
+    cf.write_atomic("(cons* %default-channels)")
+        .await
+        .expect("write");
+
+    assert_eq!(entries(dir.path()), ["channels.scm", "channels.scm.bak.1"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("channels.scm.bak.1")).expect("read"),
+        "(list)"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_atomic_keeps_the_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("channels.scm");
+    let cf = ChannelsFile::seed(Some(&path)).expect("seed");
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, "").expect("write plain");
+
+    cf.write_atomic("(list)").await.expect("first write");
+    assert_eq!(mode(&path), mode(&plain), "new file follows the umask");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).expect("chmod");
+    cf.write_atomic("(list)").await.expect("second write");
+    assert_eq!(mode(&path), 0o664, "existing mode is kept");
+}
+
+#[tokio::test]
+async fn removal_keeps_the_previous_channels_margin_comment() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    let user = format!("(list {GUIX} ; about guix\n ;; about own\n {OWN}\n {PANTHERX})");
+    let s = setup(None, Some(&user)).await;
+
+    let file = edit(&repl, &s.path, &s.baseline, remove("own"))
+        .await
+        .expect("remove")
+        .expect("file kept");
+
+    assert_eq!(names(&file), ["guix", "pantherx"]);
+    assert!(file.raw.contains("; about guix"), "{}", file.raw);
+    assert!(!file.raw.contains("; about own"), "{}", file.raw);
+}
+
+#[tokio::test]
+async fn removing_the_last_custom_channel_keeps_other_comments() {
+    let Some(repl) = common::shared_repl_or_skip().await else {
+        return;
+    };
+    for head in ["cons", "cons*"] {
+        let user =
+            format!("({head} ;; about own\n {OWN}\n ;; about the defaults\n %default-channels)");
+        let s = setup(None, Some(&user)).await;
+
+        let file = edit(&repl, &s.path, &s.baseline, remove("own"))
+            .await
+            .expect("remove")
+            .expect("file kept");
+
+        assert!(names(&file).is_empty());
+        assert!(file.raw.starts_with("(cons*"), "{}", file.raw);
+        assert!(file.raw.contains(";; about the defaults"), "{}", file.raw);
+    }
 }

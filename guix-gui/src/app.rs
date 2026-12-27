@@ -5,16 +5,17 @@ use iced::theme::Palette;
 use iced::widget::{button, column, container, row, scrollable, svg, text, tooltip, Column, Space};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use libguix::{
-    CancelHandle, Channel, ChannelOp, ChannelsFile, Guix, GuixError, InstalledPackage, KnownBug,
-    Operation, PackageSummary, ProgressEvent, ProgressStream, PullOps, ReconfigureOptions,
-    SearchFastResult, SystemBaseline, SystemPullOptions, DEFAULT_SEARCH_LIMIT,
+    CancelHandle, Channel, ChannelOp, Guix, GuixError, InstalledPackage, KnownBug, Operation,
+    PackageSummary, ProgressEvent, ProgressStream, PullOps, ReconfigureOptions, SearchFastResult,
+    SystemPullOptions, DEFAULT_SEARCH_LIMIT,
 };
 
 use crate::app_metadata::{AppMetadata, MetadataClient};
 use crate::carrier::Carrier;
 use crate::channels::{
-    describe_channels_error, load_channels_file, outcome_to_result, ApplyOutcome, ChannelsFileLoad,
-    ChannelsFileLoadOutcome, ChannelsState, ChannelsSubMode, RollbackOffer,
+    apply_edit, describe_channels_error, load_channels_file, outcome_to_result, restore_backup,
+    ApplyOutcome, ChannelsFileLoad, ChannelsFileLoadOutcome, ChannelsState, ChannelsSubMode,
+    RollbackOffer,
 };
 use crate::operation_subscription::{operation_subscription, OpEvent, OpId, OpKind, SharedOp};
 use crate::progress_summary::ProgressSummary;
@@ -834,7 +835,7 @@ impl App {
                     ChannelsFileLoadOutcome::Loaded(load) => {
                         self.channels.file = Some(load.file);
                         self.channels.backup_path = load.backup_path;
-                        self.channels.baseline = Some(load.baseline);
+                        self.channels.baseline = load.baseline;
                         self.channels.error = None;
                     }
                     // Missing file is the empty state — let the user
@@ -892,8 +893,9 @@ impl App {
                 self.channels.saving = false;
                 self.channels.file = Some(load.file);
                 self.channels.backup_path = load.backup_path;
-                self.channels.baseline = Some(load.baseline);
+                self.channels.baseline = load.baseline;
                 self.channels.error = None;
+                self.channels.rollback_offer = None;
                 self.channels.last_message = Some(crate::t!("channels-restored"));
                 Task::none()
             }
@@ -943,8 +945,9 @@ impl App {
                 self.channels.saving = false;
                 self.channels.file = Some(load.file);
                 self.channels.backup_path = load.backup_path;
-                self.channels.baseline = Some(load.baseline);
+                self.channels.baseline = load.baseline;
                 self.channels.error = None;
+                self.channels.rollback_offer = None;
                 self.channels.add_form.clear();
                 // Pop the install pairing so a later add (without
                 // install) doesn't accidentally inherit it.
@@ -966,21 +969,13 @@ impl App {
                 self.channels.file = None;
                 self.channels.backup_path = None;
                 self.channels.error = None;
+                self.channels.rollback_offer = None;
                 self.channels.last_message = Some(crate::t!("channels-reverted-to-baseline"));
                 Task::none()
             }
             Message::ChannelsApplyCompleted(Err(e)) => {
                 self.channels.saving = false;
                 self.channels.error = Some(e);
-                // A failed apply may have left a half-written or
-                // unreadable file; offer restore when a backup exists so
-                // the user isn't stranded on a raw parse error.
-                if self.channels.backup_path.is_some() {
-                    self.channels.rollback_offer = Some(RollbackOffer {
-                        backup_path: self.channels.backup_path.clone(),
-                        bug: None,
-                    });
-                }
                 Task::none()
             }
             Message::ChannelsToastDismissed => {
@@ -1826,96 +1821,27 @@ impl App {
         )
     }
 
-    /// Pipeline: pre-flight via `ChannelsFile::apply` (which calls the
-    /// REPL helper), `validate` the resulting source, then `write_atomic`.
-    /// On success, re-read the file so the parsed view stays authoritative.
     fn spawn_channels_apply(&mut self, op: ChannelOp) -> Task<Message> {
         let Some(g) = self.guix.clone() else {
             return Task::none();
         };
-        // Fresh system: adding the first channel seeds a new channels.scm
-        // from the system baseline (async read); removing from a
-        // nonexistent file is meaningless.
-        let file = match self.channels.file.clone() {
-            Some(f) => Some(f),
-            None => match &op {
-                ChannelOp::AddChannel(_) => None,
-                ChannelOp::RemoveChannelByName(_) => {
-                    self.channels.error = Some(crate::t!("channels-no-file-loaded"));
-                    return Task::none();
-                }
-            },
-        };
-        // Store-managed refusal is enforced by `write_atomic`; a freshly
-        // seeded file lives on a user-owned path so this guard only
-        // applies to an already-loaded file.
-        if let Some(f) = &file {
-            if !f.is_writable() {
-                self.channels.error = Some(crate::t!(
-                    "channels-store-managed-error",
-                    path = f.path.display().to_string()
-                ));
-                return Task::none();
-            }
-        }
         self.channels.saving = true;
         self.channels.error = None;
         self.channels.last_message = None;
         let path_override = self.settings.channels_source_path.clone();
-        let baseline = self.channels.baseline.clone();
         Task::perform(
             async move {
                 let repl = g.repl().await.map_err(|e| format!("{e}"))?;
-                let file = match file {
-                    Some(f) => f,
-                    None => {
-                        let baseline = SystemBaseline::read(None, None).await;
-                        ChannelsFile::seed_with_baseline(path_override.as_deref(), &baseline)
-                            .map_err(|e| describe_channels_error(&e))?
-                    }
-                };
-                let is_remove = matches!(op, ChannelOp::RemoveChannelByName(_));
-                let new_source = file
-                    .apply(&repl, op)
+                apply_edit(&repl, path_override.as_deref(), op)
                     .await
-                    .map_err(|e| describe_channels_error(&e))?;
-                ChannelsFile::validate(&repl, &new_source)
-                    .await
-                    .map_err(|e| describe_channels_error(&e))?;
-                if is_remove {
-                    // Removing the last user channel while /etc supplies the
-                    // baseline: delete the file so guix pull self-heals to
-                    // /etc instead of writing an empty channels list.
-                    if let Ok(list) = libguix::parse_channels_list(&new_source) {
-                        let user_left =
-                            crate::channels::user_channel_count(&list, baseline.as_ref());
-                        let etc_present =
-                            baseline.as_ref().is_some_and(SystemBaseline::etc_present);
-                        if user_left == 0 && etc_present {
-                            tokio::fs::remove_file(&file.path)
-                                .await
-                                .map_err(|e| format!("{e}"))?;
-                            return Ok(ApplyOutcome::RevertedToBaseline);
-                        }
-                    }
-                }
-                file.write_atomic(&new_source)
-                    .await
-                    .map_err(|e| describe_channels_error(&e))?;
-                // Re-read so we get the canonical parsed view (the new
-                // source is what we just wrote, but rereading also picks
-                // up any normalisation the pretty-printer applied).
-                outcome_to_result(load_channels_file(path_override).await)
-                    .map(ApplyOutcome::Written)
+                    .map_err(|e| describe_channels_error(&e))
             },
             Message::ChannelsApplyCompleted,
         )
     }
 
-    /// Copies the cached `.bak` over the active file, then re-reads. The
-    /// `.bak` is intentionally left in place — keeping the
-    /// previous-previous version means a second "Restore" press won't
-    /// silently no-op.
+    /// Puts the cached `.bak` back, then re-reads. The replaced file becomes
+    /// the new `.bak`, so a second "Restore" press undoes the first.
     fn spawn_channels_restore(&mut self) -> Task<Message> {
         let Some(file) = self.channels.file.clone() else {
             self.channels.error = Some(crate::t!("channels-no-file-loaded"));
@@ -1935,20 +1861,12 @@ impl App {
         self.channels.saving = true;
         self.channels.error = None;
         self.channels.last_message = None;
-        let path = file.path.clone();
         let path_override = self.settings.channels_source_path.clone();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                    let content = std::fs::read(&bak)?;
-                    let tmp = path.with_extension("scm.restore-tmp");
-                    std::fs::write(&tmp, &content)?;
-                    std::fs::rename(&tmp, &path)?;
-                    Ok(())
-                })
-                .await
-                .map_err(|e| crate::t!("app-restore-panicked", detail = format!("{e}")))?
-                .map_err(|e| crate::t!("app-restore-failed", detail = format!("{e}")))?;
+                restore_backup(&file, &bak)
+                    .await
+                    .map_err(|e| crate::t!("app-restore-failed", detail = e))?;
                 outcome_to_result(load_channels_file(path_override).await)
             },
             Message::ChannelsRestoreCompleted,
@@ -2907,6 +2825,40 @@ pub(crate) mod tests {
         let _ = app.update(Message::Progress(OpEvent::Finished));
         let offer = app.channels.rollback_offer.as_ref().expect("rollback");
         assert_eq!(offer.bug, Some(KnownBug::ChannelShadow74396));
+    }
+
+    #[test]
+    fn failed_edit_offers_no_restore() {
+        let mut app = test_app();
+        app.channels.saving = true;
+        app.channels.backup_path = Some(PathBuf::from("/tmp/channels.scm.bak"));
+        let _ = app.update(Message::ChannelsApplyCompleted(Err("no".into())));
+        assert!(!app.channels.saving);
+        assert_eq!(app.channels.error.as_deref(), Some("no"));
+        assert!(app.channels.rollback_offer.is_none());
+    }
+
+    #[test]
+    fn successful_edit_clears_the_rollback_offer() {
+        let load = || ChannelsFileLoad {
+            file: libguix::ChannelsFile::seed(Some(Path::new("/tmp/channels.scm"))).expect("seed"),
+            backup_path: None,
+            baseline: None,
+        };
+        for message in [
+            Message::ChannelsApplyCompleted(Ok(ApplyOutcome::Written(load()))),
+            Message::ChannelsApplyCompleted(Ok(ApplyOutcome::RevertedToBaseline)),
+            Message::ChannelsRestoreCompleted(Ok(load())),
+        ] {
+            let mut app = test_app();
+            app.channels.rollback_offer = Some(RollbackOffer {
+                backup_path: Some(PathBuf::from("/tmp/channels.scm.bak")),
+                bug: None,
+            });
+            let label = format!("{message:?}");
+            let _ = app.update(message);
+            assert!(app.channels.rollback_offer.is_none(), "{label}");
+        }
     }
 
     /// Pull completions NOT originating from a channels-tab edit must

@@ -7,7 +7,7 @@
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Column, Space};
 use iced::{Element, Length};
-use libguix::Channel;
+use libguix::{Channel, ChannelsList};
 
 use crate::app::{should_render_remove_warning, App, Message};
 use crate::carrier::Carrier;
@@ -432,7 +432,7 @@ fn installed_list(app: &App) -> Element<'_, Message> {
     let mut user_count = 0usize;
     let mut has_system = false;
     for c in channels {
-        if crate::channels::is_system_channel(baseline, &c.name) {
+        if crate::channels::is_system_channel(baseline, c) {
             has_system = true;
             system_rows = system_rows.push(system_channel_row(c));
         } else {
@@ -705,9 +705,12 @@ fn remove_warning_dialog<'a>(app: &'a App, ch: &'a Channel) -> Option<Element<'a
 }
 
 fn per_row_action<'a>(app: &'a App, ch: &'a Channel, writable: bool) -> Element<'a, Message> {
-    // The `guix` channel is locked — removing it would break the user's
-    // setup. We don't render an action for it.
-    if ch.name == "guix" {
+    // Without `%default-channels` this entry is the only source of Guix.
+    let explicit = matches!(
+        app.channels.file.as_ref().map(|f| &f.list),
+        Some(ChannelsList::Explicit(_))
+    );
+    if ch.name == "guix" && explicit {
         return text(crate::t!("channels-locked"))
             .size(11)
             .color(MUTED)

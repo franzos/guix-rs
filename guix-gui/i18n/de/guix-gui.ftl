@@ -48,7 +48,6 @@ app-bootstrap-help =
     Danach funktioniert dieser Button für künftige Updates.
 app-set-source-config-first = Lege zuerst den Pfad zur Quell-Config im System-Tab fest.
 app-op-start-failed = Op konnte nicht gestartet werden: { $error }
-app-restore-panicked = Wiederherstellungs-Task abgestürzt: { $detail }
 app-restore-failed = Wiederherstellung fehlgeschlagen: { $detail }
 app-discovery-client-failed = Discovery-Client fehlgeschlagen: { $detail }
 

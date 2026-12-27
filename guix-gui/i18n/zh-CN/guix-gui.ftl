@@ -46,7 +46,6 @@ app-bootstrap-help =
     之后，此按钮即可用于后续的更新。
 app-set-source-config-first = 请先在“设置”标签页中设置源配置路径。
 app-op-start-failed = 启动操作失败：{ $error }
-app-restore-panicked = 还原任务崩溃：{ $detail }
 app-restore-failed = 还原失败：{ $detail }
 app-discovery-client-failed = 发现客户端失败：{ $detail }
 

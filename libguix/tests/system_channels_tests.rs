@@ -1,6 +1,6 @@
 use std::fs;
 
-use libguix::{BaselineSource, SystemBaseline};
+use libguix::{BaselineSource, ChannelsError, SystemBaseline};
 
 fn write(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     let p = dir.join(name);
@@ -17,7 +17,9 @@ async fn etc_wins_and_is_verbatim() {
     let dir = tempfile::tempdir().unwrap();
     let etc = write(dir.path(), "etc.scm", ETC);
     let prov = write(dir.path(), "prov.scm", PROVENANCE);
-    let b = SystemBaseline::read(Some(&etc), Some(&prov)).await;
+    let b = SystemBaseline::read(Some(&etc), Some(&prov))
+        .await
+        .expect("read");
     assert_eq!(b.source, BaselineSource::Etc);
     assert!(b.etc_present());
     let names: Vec<&str> = b.channels.iter().map(|c| c.name.as_str()).collect();
@@ -32,7 +34,9 @@ async fn provenance_used_when_etc_absent_and_commits_stripped() {
     let dir = tempfile::tempdir().unwrap();
     let etc = dir.path().join("does-not-exist.scm");
     let prov = write(dir.path(), "prov.scm", PROVENANCE);
-    let b = SystemBaseline::read(Some(&etc), Some(&prov)).await;
+    let b = SystemBaseline::read(Some(&etc), Some(&prov))
+        .await
+        .expect("read");
     assert_eq!(b.source, BaselineSource::Provenance);
     assert!(!b.etc_present());
     let names: Vec<&str> = b.channels.iter().map(|c| c.name.as_str()).collect();
@@ -46,7 +50,33 @@ async fn defaults_when_neither_present() {
     let dir = tempfile::tempdir().unwrap();
     let etc = dir.path().join("nope-a.scm");
     let prov = dir.path().join("nope-b.scm");
-    let b = SystemBaseline::read(Some(&etc), Some(&prov)).await;
+    let b = SystemBaseline::read(Some(&etc), Some(&prov))
+        .await
+        .expect("read");
     assert_eq!(b.source, BaselineSource::Defaults);
     assert!(b.channels.is_empty());
+}
+
+#[tokio::test]
+async fn etc_without_parsable_channels_still_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "(append (list) %default-channels)";
+    let etc = write(dir.path(), "etc.scm", body);
+    let prov = write(dir.path(), "prov.scm", PROVENANCE);
+    let b = SystemBaseline::read(Some(&etc), Some(&prov))
+        .await
+        .expect("read");
+    assert_eq!(b.source, BaselineSource::Etc);
+    assert!(b.channels.is_empty());
+    assert_eq!(b.etc_source.as_deref(), Some(body));
+}
+
+#[tokio::test]
+async fn unreadable_etc_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let prov = write(dir.path(), "prov.scm", PROVENANCE);
+    let err = SystemBaseline::read(Some(dir.path()), Some(&prov))
+        .await
+        .expect_err("a folder can't be read as a file");
+    assert!(matches!(err, ChannelsError::Io(_)), "wrong error: {err:?}");
 }

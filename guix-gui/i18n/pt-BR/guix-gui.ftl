@@ -49,7 +49,6 @@ app-bootstrap-help =
     Depois disso, este botão vai funcionar nas próximas atualizações.
 app-set-source-config-first = Defina primeiro o caminho da configuração de origem na aba Sistema.
 app-op-start-failed = Falha ao iniciar a op: { $error }
-app-restore-panicked = A tarefa de restauração entrou em pânico: { $detail }
 app-restore-failed = Falha na restauração: { $detail }
 app-discovery-client-failed = O cliente de descoberta falhou: { $detail }
 

@@ -1,10 +1,11 @@
 //! Channels tab state and helpers.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use libguix::{
-    Channel, ChannelsError, ChannelsFile, ChannelsList, InstalledPackage, KnownBug, SystemBaseline,
+    Channel, ChannelOp, ChannelsError, ChannelsFile, InstalledPackage, KnownBug, Repl,
+    SystemBaseline,
 };
 
 use guix_gui::discovery::{DiscoveredChannel, DiscoveredPackage, Discovery};
@@ -15,7 +16,8 @@ use guix_gui::discovery::{DiscoveredChannel, DiscoveredPackage, Discovery};
 pub struct ChannelsFileLoad {
     pub file: ChannelsFile,
     pub backup_path: Option<PathBuf>,
-    pub baseline: SystemBaseline,
+    /// `None` when the system's file can't be read.
+    pub baseline: Option<SystemBaseline>,
 }
 
 /// Carrying `Missing` separately from `Failed` lets the view render
@@ -28,7 +30,7 @@ pub enum ChannelsFileLoadOutcome {
 }
 
 /// A channels apply either writes a new file, or (when removing the last
-/// user channel while /etc supplies the baseline) deletes the user file so
+/// channel that /etc doesn't have as well) deletes the default user file so
 /// guix pull self-heals to /etc.
 #[derive(Debug, Clone)]
 pub enum ApplyOutcome {
@@ -86,8 +88,8 @@ pub struct ChannelsState {
     pub installed_by_channel_loading: bool,
 }
 
-/// The `.bak` snapshot is captured at offer-creation time so a
-/// concurrent edit can't shift it under the user.
+/// Offered after a failed pull. A successful edit or restore replaces the
+/// `.bak`, so either one clears the offer.
 #[derive(Debug, Clone)]
 pub struct RollbackOffer {
     pub backup_path: Option<PathBuf>,
@@ -150,7 +152,14 @@ impl AddChannelForm {
 }
 
 pub fn describe_channels_error(e: &ChannelsError) -> String {
-    e.to_string()
+    match e {
+        ChannelsError::FileNotFound { .. } => crate::t!("channels-no-file-loaded"),
+        ChannelsError::StoreManaged { path } => crate::t!(
+            "channels-store-managed-error",
+            path = path.display().to_string()
+        ),
+        e => e.to_string(),
+    }
 }
 
 /// `Missing` after a write is itself an error — the file we just wrote
@@ -171,28 +180,151 @@ pub async fn load_channels_file(path_override: Option<PathBuf>) -> ChannelsFileL
         Err(ChannelsError::FileNotFound { .. }) => return ChannelsFileLoadOutcome::Missing,
         Err(e) => return ChannelsFileLoadOutcome::Failed(describe_channels_error(&e)),
     };
-    let bak = file.backup_path();
-    let backup_path = match tokio::fs::metadata(&bak).await {
-        Ok(_) => Some(bak),
-        Err(_) => None,
-    };
-    let baseline = SystemBaseline::read(None, None).await;
+    let baseline = SystemBaseline::read(None, None)
+        .await
+        .inspect_err(|e| tracing::warn!("system channels unreadable: {e}"))
+        .ok();
     ChannelsFileLoadOutcome::Loaded(ChannelsFileLoad {
+        backup_path: existing_backup(&file).await,
         file,
-        backup_path,
         baseline,
     })
 }
 
-/// A file channel is "system" (read-only) when its name is in the baseline; unknown baseline (None) means treat everything as user's.
-pub fn is_system_channel(baseline: Option<&SystemBaseline>, name: &str) -> bool {
-    baseline.map(|b| b.contains(name)).unwrap_or(false)
+async fn existing_backup(file: &ChannelsFile) -> Option<PathBuf> {
+    let bak = file.backup_path();
+    tokio::fs::metadata(&bak).await.is_ok().then_some(bak)
 }
 
-/// Count of the user's own channels in a parsed list (those not in the baseline).
-pub fn user_channel_count(list: &ChannelsList, baseline: Option<&SystemBaseline>) -> usize {
-    list.channels()
-        .iter()
-        .filter(|c| !is_system_channel(baseline, &c.name))
-        .count()
+/// Applies `op` to the file on disk; nothing is written unless the result
+/// parses.
+pub async fn apply_edit(
+    repl: &Repl,
+    path_override: Option<&Path>,
+    op: ChannelOp,
+) -> Result<ApplyOutcome, ChannelsError> {
+    let baseline = SystemBaseline::read(None, None).await?;
+    let file = ChannelsFile::read_for_edit(path_override, &baseline, &op).await?;
+    let new_source = file.apply(repl, op.clone()).await?;
+    ChannelsFile::validate(repl, &new_source).await?;
+    let overridden = path_override.is_some();
+    Ok(
+        match file
+            .commit_edit(&op, &new_source, &baseline, overridden)
+            .await?
+        {
+            Some(file) => ApplyOutcome::Written(ChannelsFileLoad {
+                backup_path: existing_backup(&file).await,
+                file,
+                baseline: Some(baseline),
+            }),
+            None => ApplyOutcome::RevertedToBaseline,
+        },
+    )
+}
+
+/// Writes the content of `bak` over `file`; the replaced content becomes the
+/// new `.bak`.
+pub async fn restore_backup(file: &ChannelsFile, bak: &Path) -> Result<(), String> {
+    let content = tokio::fs::read_to_string(bak)
+        .await
+        .map_err(|e| e.to_string())?;
+    file.write_atomic(&content)
+        .await
+        .map_err(|e| describe_channels_error(&e))
+}
+
+/// A file channel is "system" (read-only) when the baseline has the same name and URL; unknown baseline (None) means treat everything as user's.
+pub fn is_system_channel(baseline: Option<&SystemBaseline>, channel: &Channel) -> bool {
+    baseline.is_some_and(|b| {
+        b.channels
+            .iter()
+            .any(|c| c.name == channel.name && bare_url(&c.url) == bare_url(&channel.url))
+    })
+}
+
+fn bare_url(url: &str) -> &str {
+    let url = url.strip_suffix('/').unwrap_or(url);
+    url.strip_suffix(".git").unwrap_or(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn system_row_needs_matching_url() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let etc = dir.path().join("etc.scm");
+        std::fs::write(
+            &etc,
+            r#"(list (channel (name 'guix) (url "https://git.guix.gnu.org/guix.git")))"#,
+        )
+        .expect("write etc");
+        let baseline = SystemBaseline::read(Some(&etc), None)
+            .await
+            .expect("baseline");
+        let channel = |name: &str, url: &str| Channel {
+            name: name.into(),
+            url: url.into(),
+            branch: None,
+            commit: None,
+            introduction_commit: None,
+            introduction_fingerprint: None,
+        };
+        let is_system =
+            |name: &str, url: &str| is_system_channel(Some(&baseline), &channel(name, url));
+
+        for url in [
+            "https://git.guix.gnu.org/guix.git",
+            "https://git.guix.gnu.org/guix",
+            "https://git.guix.gnu.org/guix/",
+            "https://git.guix.gnu.org/guix.git/",
+        ] {
+            assert!(is_system("guix", url), "{url}");
+        }
+        assert!(!is_system("guix", "https://example.org/guix.git"));
+        assert!(!is_system("other", "https://git.guix.gnu.org/guix.git"));
+        assert!(!is_system_channel(
+            None,
+            &channel("guix", "https://git.guix.gnu.org/guix.git")
+        ));
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("dotfiles.scm");
+        std::fs::write(&real, "(cons* %default-channels)").expect("write");
+        let link = dir.path().join("channels.scm");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let file = ChannelsFile::read(Some(&link)).await.expect("read");
+        let bak = file.backup_path();
+        std::fs::write(&bak, "(list)").expect("write bak");
+
+        restore_backup(&file, &bak)
+            .await
+            .expect_err("expected refusal");
+
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), real);
+        assert_eq!(std::fs::read_to_string(&bak).expect("bak"), "(list)");
+    }
+
+    #[tokio::test]
+    async fn restore_swaps_file_and_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("channels.scm");
+        std::fs::write(&path, "(cons* %default-channels)").expect("write");
+        let file = ChannelsFile::read(Some(&path)).await.expect("read");
+        let bak = file.backup_path();
+        std::fs::write(&bak, "(list)").expect("write bak");
+
+        restore_backup(&file, &bak).await.expect("restore");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), "(list)");
+        assert_eq!(
+            std::fs::read_to_string(&bak).expect("bak"),
+            "(cons* %default-channels)"
+        );
+    }
 }

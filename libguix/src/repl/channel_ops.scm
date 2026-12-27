@@ -36,7 +36,11 @@
                     (list 'error 'parse-error
                           "no `list` / `cons*` / `cons` form found"
                           #f #f)
-                    (let* ((channels-form (list-ref all-forms idx))
+                    (let* ((form (list-ref all-forms idx))
+                           (channels-form
+                            (if (eq? form '%default-channels)
+                                (list 'cons* form)
+                                form))
                            (new-form (libguix-rs:apply-op-to-form
                                       channels-form op-sexp)))
                       (cond
@@ -55,11 +59,13 @@
            #f #f))))
 
 ;; Returns the 0-based index of the first non-blank form whose head
-;; (sans comment annotations) is `list`, `cons*` or `cons`, or #f.
+;; (sans comment annotations) is `list`, `cons*` or `cons`, or that is a
+;; bare `%default-channels`, or #f.
 (define (libguix-rs:find-channels-index forms)
   (let loop ((fs forms) (i 0))
     (cond
      ((null? fs) #f)
+     ((eq? (car fs) '%default-channels) i)
      ((let ((h (libguix-rs:form-head (car fs))))
         (and h (memq h '(list cons cons*))))
       i)
@@ -137,11 +143,8 @@
 ;; Drop the first channel element whose inner `(channel …)` matches
 ;; `name-sym`. The match drops the whole element (wrapper included) plus
 ;; any immediately preceding <blank>/<comment> records (so inline
-;; alternate-URL comments attached to the channel go with it).
-;;
-;; If the matched element is the only channel in a `cons`/`cons*` form,
-;; the result collapses to `(cons* %default-channels)`, a form our own
-;; parser re-reads (the bare `%default-channels` symbol does not).
+;; alternate-URL comments attached to the channel go with it), up to a
+;; margin comment, which belongs to the element before it.
 (define (libguix-rs:op-remove-channel-by-name channels-form name-sym)
   (let* ((head (car channels-form))
          (elements (cdr channels-form))
@@ -165,28 +168,8 @@
       (list 'error 'not-found
             (symbol->string name-sym) #f #f))
      (else
-      (let* ((new-elements (reverse kept))
-             ;; Count real (non-blank) channel-like elements remaining.
-             (real-count (libguix-rs:count-non-blanks new-elements)))
-        (cond
-         ((and (or (eq? head 'cons) (eq? head 'cons*))
-               ;; If only `%default-channels` (+ optional blanks) remain,
-               ;; collapse to `(cons* %default-channels)`, a form our own
-               ;; parser re-reads (the bare symbol is not).
-               (libguix-rs:only-default-channels? new-elements))
-          (list 'cons* '%default-channels))
-         ((eq? head 'cons)
-          ;; `cons` requires exactly two args. If a non-tail element was
-          ;; removed and we now have just one non-blank custom channel
-          ;; left plus `%default-channels`, keep `cons`. Otherwise we
-          ;; need to switch shape — but pre-flight only allows removing
-          ;; names that ARE in the custom list, so for `cons` the only
-          ;; reachable state here is: matched the sole custom channel.
-          ;; That case is handled above (collapse). Defensive fallback:
-          ;; promote to cons*.
-          (cons 'cons* new-elements))
-         (else
-          (cons head new-elements))))))))
+      ;; `cons` takes exactly two args, so it can't lose its channel.
+      (cons (if (eq? head 'cons) 'cons* head) (reverse kept))))))
 
 ;; Returns #t if `elt` is a channel (possibly wrapped) whose inner
 ;; `(channel (name 'NAME) …)` has `(eq? NAME name-sym)`.
@@ -235,32 +218,14 @@
          (else #f))))
      (else (loop (cdr fields))))))
 
-;; Drops leading <blank> records from a list. Used to strip
-;; comments/blanks attached to the channel we just removed.
+;; Drops leading <blank> records from a list, up to a margin comment. Used
+;; to strip comments/blanks attached to the channel we just removed.
 (define (libguix-rs:drop-leading-blanks lst)
   (cond
    ((null? lst) '())
+   ((and (comment? (car lst)) (comment-margin? (car lst))) lst)
    ((blank? (car lst)) (libguix-rs:drop-leading-blanks (cdr lst)))
    (else lst)))
-
-;; Returns the count of non-<blank> elements in `lst`.
-(define (libguix-rs:count-non-blanks lst)
-  (let loop ((ls lst) (n 0))
-    (cond
-     ((null? ls) n)
-     ((blank? (car ls)) (loop (cdr ls) n))
-     (else (loop (cdr ls) (+ n 1))))))
-
-;; Returns #t if `lst` contains exactly one non-blank element and it is
-;; the symbol `%default-channels`.
-(define (libguix-rs:only-default-channels? lst)
-  (let loop ((ls lst) (seen-default? #f) (others? #f))
-    (cond
-     ((null? ls) (and seen-default? (not others?)))
-     ((blank? (car ls)) (loop (cdr ls) seen-default? others?))
-     ((eq? (car ls) '%default-channels)
-      (loop (cdr ls) #t others?))
-     (else (loop (cdr ls) seen-default? #t)))))
 
 ;; Splits a `cons` / `cons*` element list into (head-elts, trailing-blanks,
 ;; tail). The tail is the last non-blank element; trailing-blanks are any

@@ -41,42 +41,72 @@ pub fn parse_channels(input: &str) -> Result<Vec<Channel>, GuixError> {
 /// skipped. Tolerates wrapper forms (`(channel-with-substitutes-available
 /// (channel …) …)`) by walking one level in to find the inner channel.
 pub fn parse_channels_list(input: &str) -> Result<ChannelsList, GuixError> {
+    let form = channels_form(input)?;
+    match form_head(&form) {
+        None => Ok(ChannelsList::WithDefaults(Vec::new())),
+        Some("list") => Ok(ChannelsList::Explicit(parse_channel_elements(&form)?)),
+        Some(head) => Ok(ChannelsList::WithDefaults(parse_cons_elements(
+            &form, head,
+        )?)),
+    }
+}
+
+/// True when every element of the channels form is a `(channel …)` made of
+/// constants only. [`parse_channels_list`] skips variables and wrappers, so
+/// its result says nothing about them; `%default-channels` counts as a
+/// variable.
+pub fn channels_list_is_literal(input: &str) -> bool {
+    channels_form(input).is_ok_and(|form| {
+        form.list_iter()
+            .is_some_and(|it| it.skip(1).all(is_literal_channel))
+    })
+}
+
+/// The first top-level `list` / `cons*` / `cons` form, or a bare
+/// `%default-channels`, which is valid Scheme for the default channel list.
+fn channels_form(input: &str) -> Result<lexpr::Value, GuixError> {
     // `lexpr::from_str` only reads the first form; `Parser::value_iter`
     // walks every top-level form so we can skip preambles like
     // `(use-modules …)` and `;;`-comments (lexpr eats line comments).
     let mut parser = lexpr::Parser::from_str(input);
     for v in parser.value_iter() {
         let val = v.map_err(|e| GuixError::Parse(format!("channels: lexpr parse: {e}")))?;
-
-        // A bare `%default-channels` is valid Scheme (guix evaluates it to the
-        // default channel list); accept it as an empty WithDefaults.
-        if val.as_symbol() == Some("%default-channels") {
-            return Ok(ChannelsList::WithDefaults(Vec::new()));
-        }
-
-        let head = match val
-            .list_iter()
-            .and_then(|mut it| it.next().and_then(|h| h.as_symbol().map(str::to_owned)))
+        if val.as_symbol() == Some("%default-channels")
+            || matches!(form_head(&val), Some("list" | "cons*" | "cons"))
         {
-            Some(h) => h,
-            None => continue,
-        };
-
-        match head.as_str() {
-            "list" => return Ok(ChannelsList::Explicit(parse_channel_elements(&val)?)),
-            "cons*" | "cons" => {
-                return Ok(ChannelsList::WithDefaults(parse_cons_elements(
-                    &val, &head,
-                )?))
-            }
-            // Skip preamble forms (e.g. `(use-modules …)`, `(define …)`).
-            _ => continue,
+            return Ok(val);
         }
     }
 
     Err(GuixError::Parse(
         "channels: no `list` / `cons*` / `cons` form found".into(),
     ))
+}
+
+fn form_head(val: &lexpr::Value) -> Option<&str> {
+    val.list_iter()?.next()?.as_symbol()
+}
+
+fn is_literal_channel(val: &lexpr::Value) -> bool {
+    form_head(val) == Some("channel")
+        && val
+            .list_iter()
+            .is_some_and(|it| it.skip(1).all(is_literal_field))
+}
+
+fn is_literal_field(field: &lexpr::Value) -> bool {
+    let Some(mut it) = field.list_iter() else {
+        return false;
+    };
+    let (Some(key), Some(value), None) = (it.next(), it.next(), it.next()) else {
+        return false;
+    };
+    match key.as_symbol() {
+        Some("name") => form_head(value) == Some("quote"),
+        Some("url" | "branch" | "commit") => value.is_string(),
+        Some("introduction") => matches!(parse_make_introduction(value), (Some(_), Some(_))),
+        _ => false,
+    }
 }
 
 /// Parses `(list (channel …) (channel-with-substitutes-available …) …)`.
@@ -362,6 +392,34 @@ mod tests {
         // accepts it, so we must too.
         let parsed = parse_channels_list("%default-channels").expect("bare symbol parses");
         assert!(matches!(parsed, ChannelsList::WithDefaults(v) if v.is_empty()));
+    }
+
+    #[test]
+    fn only_constant_channels_are_literal() {
+        const CHANNEL: &str = "(channel (name 'a) (url \"https://a\") (branch \"b\") \
+             (commit \"c\") (introduction (make-channel-introduction \"d\" \
+             (openpgp-fingerprint \"E\"))))";
+        assert!(channels_list_is_literal("(list)"));
+        assert!(channels_list_is_literal(&format!(
+            "(use-modules (guix ci)) (list {CHANNEL} {CHANNEL})"
+        )));
+        for elements in [
+            "%extra",
+            "(channel-with-substitutes-available (channel (name 'a) (url \"u\")) \"s\")",
+            "(channel (name name) (url \"u\"))",
+            "(channel (name 'a) (url %url))",
+            "(channel (name 'a) (url \"u\") (commit %pin))",
+            "(channel (name 'a) (url \"u\") (introduction %intro))",
+            "(channel (inherit %base) (name 'a) (url \"u\"))",
+        ] {
+            let source = format!("(list {CHANNEL} {elements})");
+            assert!(!channels_list_is_literal(&source), "{source}");
+        }
+        assert!(!channels_list_is_literal("%default-channels"));
+        assert!(!channels_list_is_literal(&format!(
+            "(cons* {CHANNEL} %default-channels)"
+        )));
+        assert!(!channels_list_is_literal("(append (list))"));
     }
 
     #[test]
