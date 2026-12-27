@@ -10,7 +10,7 @@
 //! * **screenshots.debian.net** — keyed by binary package name, which
 //!   often matches the Guix name directly. No mapping table needed.
 //!
-//! Strictly opt-in via `Settings::app_metadata`. All fetches are
+//! On by default, switched off via `Settings::app_metadata`. All fetches are
 //! best-effort; failures degrade silently to "no metadata" rather than
 //! surfacing as errors in the UI.
 
@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{self, Stream, StreamExt};
+use iced::widget::image;
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::OnceCell;
 
 use crate::settings::AppMetadataSettings;
 
@@ -28,6 +30,7 @@ const DEBIAN_SCREENSHOTS_API: &str = "https://screenshots.debian.net/json/packag
 const USER_AGENT: &str = concat!("guix-gui/", env!("CARGO_PKG_VERSION"));
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const SCREENSHOT_PREFETCH: usize = 3;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Disk cache TTL for icons and screenshot bytes. Long because icons
 /// rarely change and re-downloading on every cold start defeats the
@@ -40,7 +43,7 @@ const BYTES_SUBDIR: &str = "bytes";
 #[derive(Clone)]
 pub struct MetadataClient {
     http: reqwest::Client,
-    flathub_index: Arc<RwLock<Option<FlathubIndex>>>,
+    flathub_index: Arc<OnceCell<FlathubIndex>>,
     /// Root for persistent icon + screenshot bytes. `None` disables the
     /// on-disk layer (falls back to per-session in-memory only).
     cache_root: Option<PathBuf>,
@@ -93,7 +96,7 @@ impl FlathubIndex {
 #[derive(Debug, Clone)]
 pub struct AppMetadata {
     pub flathub: Option<FlathubMetadata>,
-    pub debian_screenshots: Vec<Screenshot>,
+    pub debian_screenshots: Vec<image::Handle>,
 }
 
 impl AppMetadata {
@@ -103,15 +106,10 @@ impl AppMetadata {
 }
 
 #[derive(Debug, Clone)]
-pub struct Screenshot {
-    pub bytes: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone)]
 pub struct FlathubMetadata {
     pub component_id: String,
-    pub icon_bytes: Option<Vec<u8>>,
-    pub screenshots: Vec<Screenshot>,
+    pub icon: Option<image::Handle>,
+    pub screenshots: Vec<image::Handle>,
 }
 
 // --- API response shapes -------------------------------------------------
@@ -149,9 +147,17 @@ struct DebianScreenshotsResp {
 #[derive(Deserialize)]
 struct DebianScreenshot {
     #[serde(default)]
-    large_image_url: Option<String>,
-    #[serde(default)]
-    screenshot_url: Option<String>,
+    screenshot_image_url: Option<String>,
+}
+
+impl DebianScreenshotsResp {
+    fn urls(self) -> Vec<String> {
+        self.screenshots
+            .into_iter()
+            .filter_map(|s| s.screenshot_image_url)
+            .take(SCREENSHOT_PREFETCH)
+            .collect()
+    }
 }
 
 // --- Client --------------------------------------------------------------
@@ -164,24 +170,29 @@ impl MetadataClient {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(HTTP_TIMEOUT)
+            .https_only(true)
             .build()?;
         let cache_root =
             directories::ProjectDirs::from("", "", "guix-gui").map(|d| d.cache_dir().to_path_buf());
         Ok(Self {
             http,
-            flathub_index: Arc::new(RwLock::new(None)),
+            flathub_index: Arc::new(OnceCell::new()),
             cache_root,
         })
     }
 
-    /// Fallback when `Client::builder()` fails on startup — default
+    /// Fallback when `Client::builder()` fails on startup — HTTPS-only
     /// reqwest client, no custom UA or timeout, so the GUI still launches.
     pub fn degraded() -> Self {
         let cache_root =
             directories::ProjectDirs::from("", "", "guix-gui").map(|d| d.cache_dir().to_path_buf());
         Self {
-            http: reqwest::Client::new(),
-            flathub_index: Arc::new(RwLock::new(None)),
+            // `Client::new()` panics on the same failure.
+            http: reqwest::Client::builder()
+                .https_only(true)
+                .build()
+                .expect("default HTTP client"),
+            flathub_index: Arc::new(OnceCell::new()),
             cache_root,
         }
     }
@@ -271,22 +282,19 @@ impl MetadataClient {
         format!("{:016x}", h.finish())
     }
 
-    /// Disk-cached counterpart to `fetch_bytes` — read-through with a
-    /// write-back on miss. Used for everything image-shaped (icons in
-    /// the full Search detail fetch, all screenshots).
-    async fn fetch_bytes_cached(&self, url: &str) -> Option<Vec<u8>> {
+    /// Disk-cached image fetch — read-through with a write-back on miss.
+    /// Used for icons in the full Search detail fetch and all screenshots.
+    async fn fetch_image(&self, url: &str) -> Option<image::Handle> {
         let key = Self::url_key(url);
         if let Some(bytes) = self.read_cache(BYTES_SUBDIR, &key).await {
-            if is_supported_image(&bytes) {
-                return Some(bytes);
+            if let Some(handle) = image_handle(&bytes) {
+                return Some(handle);
             }
         }
         let bytes = self.fetch_bytes(url).await?;
-        if !is_supported_image(&bytes) {
-            return None;
-        }
+        let handle = image_handle(&bytes)?;
         self.write_cache(BYTES_SUBDIR, &key, &bytes).await;
-        Some(bytes)
+        Some(handle)
     }
 
     pub async fn fetch(&self, guix_name: &str, cfg: AppMetadataSettings) -> AppMetadata {
@@ -319,54 +327,32 @@ impl MetadataClient {
     }
 
     /// Lightweight path for the Home tab: resolve the Flathub component
-    /// for `guix_name` and fetch just its icon bytes. Skips screenshot
+    /// for `guix_name` and fetch just its icon. Skips screenshot
     /// metadata so opening Home doesn't fan out into ~7 requests per
     /// tile. On a disk cache hit, the network is skipped entirely —
     /// including the appstream/{id} JSON lookup, which is the whole
     /// point of caching by Guix name rather than by URL.
-    pub async fn fetch_icon(&self, guix_name: &str) -> Option<Vec<u8>> {
+    pub async fn fetch_icon(&self, guix_name: &str) -> Option<image::Handle> {
         let key = Self::safe_name(guix_name);
         if let Some(bytes) = self.read_cache(ICONS_BY_NAME_SUBDIR, &key).await {
-            if is_supported_image(&bytes) {
-                return Some(bytes);
+            if let Some(handle) = image_handle(&bytes) {
+                return Some(handle);
             }
         }
         let id = self.flathub_lookup(guix_name).await?;
         let url = format!("{FLATHUB_API}/appstream/{id}");
-        let resp: FlathubAppstream = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()?;
+        let resp: FlathubAppstream = self.fetch_json(&url).await?;
         let icon_url = resp.icon?;
         let bytes = self.fetch_bytes(&icon_url).await?;
-        if !is_supported_image(&bytes) {
-            return None;
-        }
+        let handle = image_handle(&bytes)?;
         self.write_cache(ICONS_BY_NAME_SUBDIR, &key, &bytes).await;
-        Some(bytes)
+        Some(handle)
     }
 
     async fn fetch_flathub(&self, guix_name: &str) -> Option<FlathubMetadata> {
         let id = self.flathub_lookup(guix_name).await?;
         let url = format!("{FLATHUB_API}/appstream/{id}");
-        let resp: FlathubAppstream = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()?;
+        let resp: FlathubAppstream = self.fetch_json(&url).await?;
 
         let mut screenshot_urls: Vec<String> = Vec::new();
         for s in resp.screenshots.into_iter().take(SCREENSHOT_PREFETCH) {
@@ -385,59 +371,48 @@ impl MetadataClient {
             }
         }
 
-        let icon_bytes = if let Some(url) = resp.icon.as_deref() {
-            self.fetch_bytes_cached(url).await
+        let icon = if let Some(url) = resp.icon.as_deref() {
+            self.fetch_image(url).await
         } else {
             None
         };
-        let screenshots = self.fetch_screenshot_bytes(screenshot_urls).await;
+        let screenshots = self.fetch_screenshots(screenshot_urls).await;
 
         Some(FlathubMetadata {
             component_id: id,
-            icon_bytes,
+            icon,
             screenshots,
         })
     }
 
-    async fn fetch_debian(&self, guix_name: &str) -> Vec<Screenshot> {
+    async fn fetch_debian(&self, guix_name: &str) -> Vec<image::Handle> {
         let url = format!("{DEBIAN_SCREENSHOTS_API}/{guix_name}");
-        let Ok(resp) = self.http.get(&url).send().await else {
+        let Some(body) = self.fetch_json::<DebianScreenshotsResp>(&url).await else {
             return Vec::new();
         };
-        let Ok(resp) = resp.error_for_status() else {
-            return Vec::new();
-        };
-        let Ok(body): Result<DebianScreenshotsResp, _> = resp.json().await else {
-            return Vec::new();
-        };
-        let urls: Vec<String> = body
-            .screenshots
-            .into_iter()
-            .filter_map(|s| s.large_image_url.or(s.screenshot_url))
-            .take(SCREENSHOT_PREFETCH)
-            .collect();
-        self.fetch_screenshot_bytes(urls).await
+        self.fetch_screenshots(body.urls()).await
     }
 
-    /// Fetch screenshot bytes concurrently so the detail pane can
+    /// Fetch screenshots concurrently so the detail pane can
     /// display them without a second message round-trip. Read-through
     /// the disk cache so opening the same package twice doesn't
     /// re-download the same screenshots.
-    async fn fetch_screenshot_bytes(&self, urls: Vec<String>) -> Vec<Screenshot> {
-        let futs = urls.into_iter().map(|url| {
-            let this = self.clone();
-            async move {
-                let bytes = this.fetch_bytes_cached(&url).await;
-                Screenshot { bytes }
-            }
-        });
-        futures_util::future::join_all(futs).await
+    async fn fetch_screenshots(&self, urls: Vec<String>) -> Vec<image::Handle> {
+        let futs = urls.iter().map(|url| self.fetch_image(url));
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
-    /// Fetch raw bytes for an image URL. Bounded so a runaway response
-    /// can't balloon memory — Flathub icons are tiny (a few KB).
-    pub async fn fetch_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        const MAX_BYTES: usize = 4 * 1024 * 1024;
+    async fn fetch_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Option<T> {
+        serde_json::from_slice(&self.fetch_bytes(url).await?).ok()
+    }
+
+    /// Fetch a response body. Bounded so a runaway response can't balloon
+    /// memory.
+    async fn fetch_bytes(&self, url: &str) -> Option<Vec<u8>> {
         let resp = self
             .http
             .get(url)
@@ -446,41 +421,52 @@ impl MetadataClient {
             .ok()?
             .error_for_status()
             .ok()?;
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() > MAX_BYTES {
-            return None;
-        }
-        Some(bytes.to_vec())
+        let chunks = stream::try_unfold(resp, |mut resp| async {
+            Ok::<_, reqwest::Error>(resp.chunk().await?.map(|chunk| (chunk, resp)))
+        });
+        read_limited(chunks, MAX_BYTES).await
     }
 
     async fn flathub_lookup(&self, guix_name: &str) -> Option<String> {
-        if let Some(idx) = self.flathub_index.read().await.as_ref() {
-            return idx.lookup(guix_name);
-        }
-        // Slow path: fetch the full ID list once.
-        let url = format!("{FLATHUB_API}/appstream");
-        let ids: Vec<String> = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
+        // A failed download leaves the cell empty, so the next lookup retries.
+        let idx = self
+            .flathub_index
+            .get_or_try_init(|| async {
+                let ids = self.fetch_json(&format!("{FLATHUB_API}/appstream")).await;
+                ids.map(FlathubIndex::build).ok_or(())
+            })
             .await
             .ok()?;
-        let idx = FlathubIndex::build(ids);
-        let hit = idx.lookup(guix_name);
-        *self.flathub_index.write().await = Some(idx);
-        hit
+        idx.lookup(guix_name)
     }
 }
 
+/// `None` as soon as the chunks add up to more than `limit` bytes.
+async fn read_limited<C: AsRef<[u8]>, E>(
+    chunks: impl Stream<Item = Result<C, E>>,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let mut chunks = std::pin::pin!(chunks);
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.ok()?;
+        if chunk.as_ref().len() > limit - body.len() {
+            return None;
+        }
+        body.extend_from_slice(chunk.as_ref());
+    }
+    Some(body)
+}
+
+/// iced decodes once per handle id and every call makes a new id: don't call from `view()`.
+fn image_handle(bytes: &[u8]) -> Option<image::Handle> {
+    is_supported_image(bytes).then(|| image::Handle::from_bytes(bytes.to_vec()))
+}
+
 /// Magic-byte sniff for formats `iced::widget::image` accepts: PNG,
-/// JPEG, WebP. Rejects everything else so the lightbox never decodes
-/// untrusted bytes from a hostile or buggy upstream.
-pub fn is_supported_image(bytes: &[u8]) -> bool {
+/// JPEG, WebP. Rejects everything else so iced never decodes untrusted
+/// bytes from a hostile or buggy upstream.
+fn is_supported_image(bytes: &[u8]) -> bool {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
     const JPEG: &[u8] = &[0xff, 0xd8, 0xff];
     if bytes.starts_with(PNG) {
@@ -498,6 +484,66 @@ pub fn is_supported_image(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debian_reply_yields_screenshot_urls() {
+        let reply: DebianScreenshotsResp = serde_json::from_str(
+            r#"{"package":"gimp","screenshots":[
+              {"thumb_image_url":"https://screenshots.debian.net/thumbnail/gimp/27743",
+               "small_image_url":"https://screenshots.debian.net/small/gimp/27743",
+               "screenshot_image_url":"https://screenshots.debian.net/screenshot/gimp/27743",
+               "version":"3.0.4"},
+              {"thumb_image_url":"https://screenshots.debian.net/thumbnail/gimp/27742",
+               "small_image_url":"https://screenshots.debian.net/small/gimp/27742",
+               "screenshot_image_url":"https://screenshots.debian.net/screenshot/gimp/27742",
+               "version":"3.0.4"}]}"#,
+        )
+        .expect("reply parses");
+        assert_eq!(
+            reply.urls(),
+            [
+                "https://screenshots.debian.net/screenshot/gimp/27743",
+                "https://screenshots.debian.net/screenshot/gimp/27742",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/icon.png", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.expect("accept");
+                let _ = conn.read(&mut [0; 1024]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nicon",
+                );
+            }
+        });
+        for client in [
+            MetadataClient::new().expect("client"),
+            MetadataClient::degraded(),
+        ] {
+            assert_eq!(client.fetch_bytes(&url).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn body_is_read_only_up_to_the_limit() {
+        async fn read(chunks: &[&'static str]) -> (Option<Vec<u8>>, usize) {
+            let mut polled = 0;
+            let body = stream::iter(chunks).map(|c| {
+                polled += 1;
+                Ok::<_, ()>(c)
+            });
+            let out = read_limited(body, 4).await;
+            (out, polled)
+        }
+        assert_eq!(read(&["ab", "cd"]).await, (Some(b"abcd".to_vec()), 2));
+        assert_eq!(read(&["ab", "cde", "f", "g"]).await, (None, 2));
+    }
 
     #[test]
     fn is_supported_image_accepts_known_magic_and_rejects_others() {

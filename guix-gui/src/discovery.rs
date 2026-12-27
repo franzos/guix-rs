@@ -25,7 +25,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use libguix::{parse_channels_list, Channel};
+use libguix::{parse_channels_list, validate_channel, Channel};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
@@ -35,19 +35,16 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Channels turn over slowly on the catalog side — an hour is plenty
 /// to keep a long-lived session honest without hammering the API.
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_SNIPPET_BYTES: usize = 4 * 1024;
 
-/// Response shape for `/api/channels`. Fields mirror the API verbatim
-/// (camelCase via serde rename). `subscriptionSnippet` is a Scheme
-/// `(channel …)` form serialized as a string.
+/// Response shape for `/api/channels` (camelCase via serde rename).
+/// `subscriptionSnippet` is a Scheme `(channel …)` form serialized as a
+/// string.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DiscoveredChannel {
+pub struct ListedChannel {
     pub name: String,
     pub url: String,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub commit: Option<String>,
     #[serde(default)]
     pub packages_count: u32,
     #[serde(default)]
@@ -55,16 +52,28 @@ pub struct DiscoveredChannel {
     pub subscription_snippet: String,
 }
 
-impl DiscoveredChannel {
+/// A listing whose snippet passed [`ListedChannel::to_channel`].
+#[derive(Debug, Clone)]
+pub struct DiscoveredChannel {
+    pub channel: Channel,
+    pub packages_count: u32,
+    pub services_count: u32,
+}
+
+impl ListedChannel {
     /// Parses `subscriptionSnippet` via libguix's `parse_channels_list`.
     /// The snippet is a bare `(channel …)` form; wrap it as
     /// `(list <snippet>)` first so the parser's top-level-form locator
     /// has something it recognises.
     ///
-    /// Returns `None` if parsing fails or the resulting channel lacks an
-    /// introduction (commit + fingerprint). The caller treats this as
-    /// "drop the entry"; we never let unintroduced channels reach the UI.
+    /// Returns `None` if the snippet doesn't parse, has no introduction,
+    /// disagrees with the listing or fails a field check. The caller treats
+    /// this as "drop the entry".
     pub fn to_channel(&self) -> Option<Channel> {
+        // The parser recurses, so the cap has to come first.
+        if self.subscription_snippet.len() > MAX_SNIPPET_BYTES {
+            return None;
+        }
         let wrapped = format!("(list {})", self.subscription_snippet);
         let parsed = parse_channels_list(&wrapped).ok()?;
         let channels = parsed.into_channels();
@@ -72,8 +81,21 @@ impl DiscoveredChannel {
         if ch.introduction_commit.is_none() || ch.introduction_fingerprint.is_none() {
             return None;
         }
-        Some(ch)
+        let matches_listing = ch.name == self.name && bare_url(&ch.url) == bare_url(&self.url);
+        (matches_listing && is_plain_url(&ch.url) && validate_channel(&ch).is_ok()).then_some(ch)
     }
+}
+
+/// ASCII only and no `user@` before the host, which could pass for the host.
+fn is_plain_url(url: &str) -> bool {
+    let authority = url.split('/').nth(2).unwrap_or_default();
+    url.is_ascii() && !authority.contains('@')
+}
+
+/// The URL without a trailing `/` or `.git`, for comparing two spellings.
+pub fn bare_url(url: &str) -> &str {
+    let url = url.strip_suffix('/').unwrap_or(url);
+    url.strip_suffix(".git").unwrap_or(url)
 }
 
 /// Response shape for `/api/packages`. The API returns plenty more
@@ -185,7 +207,7 @@ impl Discovery {
             }
         }
         let url = format!("{TOYS_API}/channels");
-        let raw: Vec<DiscoveredChannel> = self
+        let raw: Vec<ListedChannel> = self
             .http
             .get(&url)
             .send()
@@ -194,7 +216,8 @@ impl Discovery {
             .json()
             .await?;
         let filtered = filter_introduced_channels(raw);
-        let introduced_names: HashSet<String> = filtered.iter().map(|c| c.name.clone()).collect();
+        let introduced_names: HashSet<String> =
+            filtered.iter().map(|c| c.channel.name.clone()).collect();
         let cache = ChannelCache {
             channels: filtered.clone(),
             introduced_names,
@@ -240,13 +263,18 @@ impl Discovery {
     }
 }
 
-/// Filter helper exposed for tests — applies the introduction-required
-/// rule against an already-deserialized channel list. The production
-/// path uses this after `serde_json::from_*`; tests use it on fixtures.
-pub fn filter_introduced_channels(channels: Vec<DiscoveredChannel>) -> Vec<DiscoveredChannel> {
-    channels
+/// Parses each listing and drops the ones [`ListedChannel::to_channel`]
+/// refuses.
+pub fn filter_introduced_channels(listed: Vec<ListedChannel>) -> Vec<DiscoveredChannel> {
+    listed
         .into_iter()
-        .filter(|c| c.to_channel().is_some())
+        .filter_map(|c| {
+            Some(DiscoveredChannel {
+                channel: c.to_channel()?,
+                packages_count: c.packages_count,
+                services_count: c.services_count,
+            })
+        })
         .collect()
 }
 
@@ -271,11 +299,9 @@ mod tests {
     /// successfully as a `Channel`.
     #[test]
     fn to_channel_returns_none_when_introduction_absent() {
-        let dc = DiscoveredChannel {
+        let dc = ListedChannel {
             name: "wigust".into(),
             url: "https://notabug.org/wigust/guix-wigust".into(),
-            branch: Some("master".into()),
-            commit: Some("83e86a2891dd57f54fc3568d6a56581fabbb02d2".into()),
             packages_count: 157,
             services_count: 0,
             subscription_snippet:
@@ -287,11 +313,9 @@ mod tests {
 
     #[test]
     fn to_channel_yields_channel_when_introduction_present() {
-        let dc = DiscoveredChannel {
+        let dc = ListedChannel {
             name: "glue".into(),
             url: "https://git.sr.ht/~puercopop/glue".into(),
-            branch: Some("default".into()),
-            commit: None,
             packages_count: 35,
             services_count: 3,
             subscription_snippet:
@@ -305,5 +329,88 @@ mod tests {
             Some("ea330f23fbebdb623892c1345d9bf6a0c4861276")
         );
         assert!(ch.introduction_fingerprint.is_some());
+    }
+
+    const URL: &str = "https://example.org/demo";
+
+    /// A listing for `demo` at [`URL`] whose snippet has `url` and `extra`.
+    fn listed(url: &str, extra: &str) -> ListedChannel {
+        ListedChannel {
+            name: "demo".into(),
+            url: URL.into(),
+            packages_count: 1,
+            services_count: 0,
+            subscription_snippet: format!(
+                r#"(channel (name 'demo) (url "{url}") {extra}
+                  (introduction (make-channel-introduction
+                    "ea330f23fbebdb623892c1345d9bf6a0c4861276"
+                    (openpgp-fingerprint
+                      "D5A3 4BC7 B37F 4017 D091  5CF5 EEF6 BD0D 5626 DB0F"))))"#
+            ),
+        }
+    }
+
+    #[test]
+    fn to_channel_rejects_oversized_snippet() {
+        let padded = |n: usize| {
+            let mut c = listed(URL, "");
+            c.subscription_snippet += &" ".repeat(n - c.subscription_snippet.len());
+            c
+        };
+        assert!(padded(4096).to_channel().is_some());
+        assert!(padded(4097).to_channel().is_none());
+    }
+
+    #[test]
+    fn to_channel_rejects_name_mismatch() {
+        let mut c = listed(URL, "");
+        assert!(c.to_channel().is_some());
+        c.name = "other".into();
+        assert!(c.to_channel().is_none());
+    }
+
+    #[test]
+    fn to_channel_rejects_url_mismatch() {
+        for same in [".git", "/", ".git/"] {
+            let url = format!("{URL}{same}");
+            assert!(listed(&url, "").to_channel().is_some(), "{url}");
+        }
+        assert!(listed("https://example.net/demo", "")
+            .to_channel()
+            .is_none());
+    }
+
+    #[test]
+    fn to_channel_rejects_user_in_url() {
+        let both = |url: &str| {
+            let mut c = listed(url, "");
+            c.url = url.into();
+            c.to_channel()
+        };
+        assert!(both("https://example.org/~user@host/demo").is_some());
+        for url in [
+            "https://github.com@example.org/demo",
+            "https://user:pw@example.org/demo",
+            "ssh://git@example.org/demo",
+        ] {
+            assert!(both(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn to_channel_rejects_non_ascii_url() {
+        let url = "https://ex\u{0430}mple.org/demo";
+        let mut c = listed(url, "");
+        c.url = url.into();
+        assert!(c.to_channel().is_none());
+    }
+
+    #[test]
+    fn to_channel_rejects_non_hex_commit() {
+        let ok = r#"(commit "0c11b6bb8f9579b52b4938de52a9fb602ae6eafe")"#;
+        assert!(listed(URL, ok).to_channel().is_some());
+        assert!(listed(URL, r#"(commit "see-website")"#)
+            .to_channel()
+            .is_none());
     }
 }

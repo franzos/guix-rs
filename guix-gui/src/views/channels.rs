@@ -956,14 +956,11 @@ fn packages_panel(app: &App) -> Element<'_, Message> {
 }
 
 fn package_row<'a>(app: &'a App, p: &'a DiscoveredPackage) -> Element<'a, Message> {
-    // The providing channel's `DiscoveredChannel` — used to resolve
-    // the full subscription snippet when the Add CTA needs to construct
-    // the `Channel` (via `to_channel`).
     let providing = app
         .channels
         .discover_channels
         .iter()
-        .find(|c| c.name == p.channel);
+        .find(|c| c.channel.name == p.channel);
 
     // Already-present check: the in-Installed set is the file list
     // exactly as the user sees it on the other sub-mode.
@@ -991,10 +988,9 @@ fn package_row<'a>(app: &'a App, p: &'a DiscoveredPackage) -> Element<'a, Messag
             .on_press_maybe(on_press)
             .into()
     } else {
-        let parsed = providing.and_then(|d| d.to_channel());
-        let on_press = match (writable, parsed) {
-            (true, Some(ch)) => Some(Message::DiscoverAddAndInstallClicked(
-                Carrier::new(ch),
+        let on_press = match (writable, providing) {
+            (true, Some(d)) => Some(Message::DiscoverAddAndInstallClicked(
+                Carrier::new(d.channel.clone()),
                 p.name.clone(),
             )),
             _ => None,
@@ -1085,20 +1081,17 @@ fn channel_discover_row<'a>(app: &'a App, c: &'a DiscoveredChannel) -> Element<'
         .channels
         .file
         .as_ref()
-        .map(|f| f.list.channels().iter().any(|ch| ch.name == c.name))
+        .map(|f| f.list.channels().iter().any(|ch| ch.name == c.channel.name))
         .unwrap_or(false);
 
-    let parsed = c.to_channel();
     let cta: Element<'_, Message> = if already_present {
         text(crate::t!("channels-already-added"))
             .size(11)
             .color(MUTED)
             .into()
     } else {
-        let on_press = match (writable, parsed.clone()) {
-            (true, Some(ch)) => Some(Message::DiscoverAddClicked(Carrier::new(ch))),
-            _ => None,
-        };
+        let on_press =
+            writable.then(|| Message::DiscoverAddClicked(Carrier::new(c.channel.clone())));
         button(text(crate::t!("channels-add")).size(11))
             .padding([4, 10])
             .style(styles::btn_secondary)
@@ -1108,14 +1101,15 @@ fn channel_discover_row<'a>(app: &'a App, c: &'a DiscoveredChannel) -> Element<'
 
     // Truncate the fingerprint to 20 chars so it fits visually next to
     // the other badges. The confirmation card shows the full value.
-    let fpr_short: String = parsed
-        .as_ref()
-        .and_then(|ch| ch.introduction_fingerprint.as_ref())
-        .map(|f| f.chars().take(20).collect::<String>())
-        .unwrap_or_default();
+    let fpr_short: String = c
+        .channel
+        .introduction_fingerprint
+        .iter()
+        .flat_map(|f| f.chars().take(20))
+        .collect();
 
     let title = row![
-        text(c.name.clone()).size(13).font(BOLD),
+        text(c.channel.name.clone()).size(13).font(BOLD),
         Space::new().width(Length::Fill),
         text(crate::t!("channels-pkgs", count = c.packages_count))
             .size(11)
@@ -1128,7 +1122,7 @@ fn channel_discover_row<'a>(app: &'a App, c: &'a DiscoveredChannel) -> Element<'
     .spacing(8)
     .align_y(iced::Alignment::Center);
 
-    let url_line = text(c.url.clone()).size(11).color(MUTED);
+    let url_line = text(c.channel.url.clone()).size(11).color(MUTED);
     let fpr_line = if fpr_short.is_empty() {
         text(crate::t!("channels-intro-dash")).size(11).color(MUTED)
     } else {

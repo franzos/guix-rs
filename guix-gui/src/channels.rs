@@ -8,7 +8,7 @@ use libguix::{
     SystemBaseline,
 };
 
-use guix_gui::discovery::{DiscoveredChannel, DiscoveredPackage, Discovery};
+use guix_gui::discovery::{bare_url, DiscoveredChannel, DiscoveredPackage, Discovery};
 
 /// Bundles the parsed `ChannelsFile` with the `.bak` probe so the view
 /// never has to `stat(2)` from inside `view()`.
@@ -241,11 +241,6 @@ pub fn is_system_channel(baseline: Option<&SystemBaseline>, channel: &Channel) -
             .iter()
             .any(|c| c.name == channel.name && bare_url(&c.url) == bare_url(&channel.url))
     })
-}
-
-fn bare_url(url: &str) -> &str {
-    let url = url.strip_suffix('/').unwrap_or(url);
-    url.strip_suffix(".git").unwrap_or(url)
 }
 
 #[cfg(test)]

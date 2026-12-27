@@ -390,7 +390,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     // Discovery opt-in — strict gate for the Discover sub-mode on the
     // Channels tab. When off, nothing related to discovery renders
     // anywhere in the app. Lives in METADATA alongside icons/screenshots
-    // because conceptually it's the same shape of feature: opt-in,
+    // because conceptually it's the same shape of feature:
     // network-touching, augments what's reachable from the Guix CLI.
     let discovery_check = checkbox(app.settings.discovery_enabled)
         .on_toggle(Message::DiscoveryEnabledToggled)

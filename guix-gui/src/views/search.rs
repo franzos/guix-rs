@@ -7,7 +7,6 @@ use libguix::{InstalledPackage, PackageSummary, SandboxInfo};
 
 use crate::app::{App, Message, PendingSwap, SearchError};
 use crate::app_metadata::AppMetadata;
-use crate::carrier::Carrier;
 use crate::styles::{self, BOLD, MUTED};
 use crate::views::sandbox::{install_state, permissions_block, InstallState, SessionType};
 
@@ -155,13 +154,12 @@ fn detail_pane(app: &App) -> Element<'_, Message> {
     let metadata = cached.and_then(|opt| opt.as_ref());
 
     let mut header = row![].spacing(10).align_y(iced::Alignment::Center);
-    if let Some(icon_bytes) = metadata
+    if let Some(icon) = metadata
         .and_then(|m| m.flathub.as_ref())
-        .and_then(|f| f.icon_bytes.as_ref())
+        .and_then(|f| f.icon.as_ref())
     {
-        let handle = image::Handle::from_bytes(icon_bytes.clone());
         header = header.push(
-            image(handle)
+            image(icon.clone())
                 .width(Length::Fixed(48.0))
                 .height(Length::Fixed(48.0)),
         );
@@ -313,8 +311,7 @@ fn confirm_swap_card<'a>(
 
 /// Horizontal scroll of screenshot thumbnails when at least one is
 /// available. Returns `None` when nothing's been fetched yet or both
-/// catalogs missed — silence is better than an empty placeholder for an
-/// opt-in feature.
+/// catalogs missed — silence is better than an empty placeholder.
 fn screenshots_strip<'a>(
     metadata: Option<&'a AppMetadata>,
     cache_present: bool,
@@ -323,9 +320,9 @@ fn screenshots_strip<'a>(
         Some(m) if !m.is_empty() => {
             let mut rendered: Row<'a, Message> = Row::new().spacing(8);
             let mut count = 0;
-            let push_thumb = |row: Row<'a, Message>, bytes: &Vec<u8>| -> Row<'a, Message> {
-                let handle = image::Handle::from_bytes(bytes.clone());
-                let thumb = image(handle)
+            let flathub = m.flathub.iter().flat_map(|fh| &fh.screenshots);
+            for handle in flathub.chain(&m.debian_screenshots) {
+                let thumb = image(handle.clone())
                     .width(Length::Fixed(240.0))
                     .height(Length::Fixed(150.0));
                 // Wrap in a no-padding button so the whole thumbnail is
@@ -333,22 +330,9 @@ fn screenshots_strip<'a>(
                 let btn = button(thumb)
                     .padding(0)
                     .style(styles::btn_ghost)
-                    .on_press(Message::LightboxOpened(Carrier::new(bytes.clone())));
-                row.push(btn)
-            };
-            if let Some(fh) = m.flathub.as_ref() {
-                for s in &fh.screenshots {
-                    if let Some(bytes) = &s.bytes {
-                        rendered = push_thumb(rendered, bytes);
-                        count += 1;
-                    }
-                }
-            }
-            for s in &m.debian_screenshots {
-                if let Some(bytes) = &s.bytes {
-                    rendered = push_thumb(rendered, bytes);
-                    count += 1;
-                }
+                    .on_press(Message::LightboxOpened(handle.clone()));
+                rendered = rendered.push(btn);
+                count += 1;
             }
             if count == 0 {
                 return None;

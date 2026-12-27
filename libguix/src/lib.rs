@@ -82,7 +82,7 @@ use std::time::Duration;
 
 pub use archive::ArchiveOps;
 pub use build::{BuildBuilder, BuildOps};
-pub use channels::{ChannelOp, ChannelsError, ChannelsFile};
+pub use channels::{validate_channel, ChannelOp, ChannelsError, ChannelsFile};
 pub use describe::DescribeOps;
 pub use discover::{Discovered, MIN_GUIX_VERSION_DATE};
 pub use error::{GuixError, PolkitFailure};

@@ -294,18 +294,17 @@ impl ChannelsFile {
     fn preflight(&self, op: &ChannelOp) -> Result<(), ChannelsError> {
         match op {
             ChannelOp::AddChannel(ch) => {
-                // In a `cons*` file it would replace Guix itself.
-                if ch.name == "guix" {
-                    return Err(ChannelsError::UnsupportedOp {
-                        op: "add `guix` channel".into(),
-                    });
+                validate_channel(ch)?;
+                if matches!(ch.url.split("://").next(), Some("http" | "git")) {
+                    // Warn-only by policy; MITM on cleartext swaps the Guile module
+                    // set, so it must at least be observable in logs.
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        target: "libguix::channels",
+                        url = %ch.url,
+                        "insecure channel scheme (http:// or git://) — vulnerable to MITM"
+                    );
                 }
-                if !is_valid_channel_name(&ch.name) {
-                    return Err(ChannelsError::InvalidName {
-                        name: ch.name.clone(),
-                    });
-                }
-                validate_channel_fields(ch)?;
                 if ch.introduction_commit.is_none() || ch.introduction_fingerprint.is_none() {
                     return Err(ChannelsError::MissingIntroduction {
                         name: ch.name.clone(),
@@ -481,29 +480,34 @@ fn channel_to_sexp(ch: &Channel) -> String {
     s
 }
 
-/// Beyond the Scheme-symbol shape check on `name`, blocks ASCII controls
-/// and deceptive Unicode (bidi, zero-width, separators) so a malicious
-/// discovery feed can't smuggle spoofed URLs into `channels.scm`.
-fn validate_channel_fields(ch: &Channel) -> Result<(), ChannelsError> {
+/// Checks the name and every field that is set; a missing introduction is
+/// not an error here. Blocks ASCII controls and deceptive Unicode (bidi,
+/// zero-width, separators) so a malicious discovery feed can't smuggle
+/// spoofed URLs into `channels.scm`.
+pub fn validate_channel(ch: &Channel) -> Result<(), ChannelsError> {
+    // In a `cons*` file it would replace Guix itself.
+    if ch.name == "guix" {
+        return Err(ChannelsError::UnsupportedOp {
+            op: "add `guix` channel".into(),
+        });
+    }
+    if !is_valid_channel_name(&ch.name) {
+        return Err(ChannelsError::InvalidName {
+            name: ch.name.clone(),
+        });
+    }
     validate_url(&ch.url)?;
     if let Some(b) = &ch.branch {
         validate_branch(b)?;
     }
+    if let Some(c) = &ch.commit {
+        validate_commit("commit", c)?;
+    }
     if let Some(c) = &ch.introduction_commit {
-        validate_introduction_commit(c)?;
+        validate_commit("introduction.commit", c)?;
     }
     if let Some(f) = &ch.introduction_fingerprint {
         validate_introduction_fingerprint(f)?;
-    }
-    if matches!(ch.url.split("://").next(), Some("http" | "git")) {
-        // Warn-only by policy; MITM on cleartext swaps the Guile module
-        // set, so it must at least be observable in logs.
-        #[cfg(feature = "tracing")]
-        tracing::warn!(
-            target: "libguix::channels",
-            url = %ch.url,
-            "insecure channel scheme (http:// or git://) — vulnerable to MITM"
-        );
     }
     Ok(())
 }
@@ -579,16 +583,16 @@ fn validate_branch(branch: &str) -> Result<(), ChannelsError> {
     Ok(())
 }
 
-fn validate_introduction_commit(commit: &str) -> Result<(), ChannelsError> {
+fn validate_commit(field: &str, commit: &str) -> Result<(), ChannelsError> {
     if commit.len() < 7 || commit.len() > 64 {
         return Err(ChannelsError::Invalid {
-            field: "introduction.commit".into(),
+            field: field.into(),
             reason: format!("length {} out of range 7..=64", commit.len()),
         });
     }
     if !commit.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ChannelsError::Invalid {
-            field: "introduction.commit".into(),
+            field: field.into(),
             reason: "must be hex digits only".into(),
         });
     }
@@ -614,7 +618,7 @@ fn validate_introduction_fingerprint(fpr: &str) -> Result<(), ChannelsError> {
 }
 
 /// Channel names must shape into a Scheme symbol so the embedded
-/// `(name 'foo)` form parses. Validated up-front by `preflight` —
+/// `(name 'foo)` form parses. Validated up-front by `validate_channel` —
 /// anything that fails this check is rejected with `InvalidName`
 /// rather than silently rewritten on disk.
 pub(crate) fn is_valid_channel_name(name: &str) -> bool {
@@ -882,18 +886,40 @@ mod tests {
     }
 
     #[test]
-    fn validate_introduction_commit_accepts_hex() {
-        assert!(validate_introduction_commit("abcdef0").is_ok());
-        assert!(validate_introduction_commit(&"a".repeat(64)).is_ok());
-        assert!(validate_introduction_commit("DEADBEEF").is_ok());
+    fn validate_commit_accepts_hex() {
+        assert!(validate_commit("commit", "abcdef0").is_ok());
+        assert!(validate_commit("commit", &"a".repeat(64)).is_ok());
+        assert!(validate_commit("commit", "DEADBEEF").is_ok());
     }
 
     #[test]
-    fn validate_introduction_commit_rejects_non_hex_or_bad_length() {
-        assert!(validate_introduction_commit("xyz1234").is_err());
-        assert!(validate_introduction_commit("abc").is_err());
-        assert!(validate_introduction_commit(&"a".repeat(65)).is_err());
-        assert!(validate_introduction_commit("dead beef").is_err());
+    fn validate_commit_rejects_non_hex_or_bad_length() {
+        assert!(validate_commit("commit", "xyz1234").is_err());
+        assert!(validate_commit("commit", "abc").is_err());
+        assert!(validate_commit("commit", &"a".repeat(65)).is_err());
+        assert!(validate_commit("commit", "dead beef").is_err());
+    }
+
+    #[test]
+    fn validate_commit_requires_hex() {
+        let channel = |commit: &str| Channel {
+            name: "foo".into(),
+            url: "https://example.org/foo".into(),
+            branch: None,
+            commit: Some(commit.into()),
+            introduction_commit: None,
+            introduction_fingerprint: None,
+        };
+        for ok in ["f0e1d2c", &"a".repeat(64)] {
+            validate_channel(&channel(ok)).expect(ok);
+        }
+        for bad in ["v1.2.3-rc1", "abc", &"a".repeat(65)] {
+            let err = validate_channel(&channel(bad)).expect_err(bad);
+            assert!(
+                matches!(err, ChannelsError::Invalid { ref field, .. } if field == "commit"),
+                "{bad}: {err:?}"
+            );
+        }
     }
 
     #[test]

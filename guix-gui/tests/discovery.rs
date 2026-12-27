@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use guix_gui::discovery::{
-    filter_introduced_channels, filter_packages_by_introduced, DiscoveredChannel, DiscoveredPackage,
+    filter_introduced_channels, filter_packages_by_introduced, DiscoveredPackage, ListedChannel,
 };
 use libguix::parse_channels_list;
 
@@ -16,21 +16,23 @@ const PACKAGES_MIXED: &str = include_str!("fixtures/discovery/packages-mixed.jso
 
 #[test]
 fn channels_filter_drops_no_intro_entries() {
-    let raw: Vec<DiscoveredChannel> = serde_json::from_str(CHANNELS_MIXED).expect("fixture parses");
+    let raw: Vec<ListedChannel> = serde_json::from_str(CHANNELS_MIXED).expect("fixture parses");
     assert_eq!(raw.len(), 2, "fixture has two entries");
 
     let filtered = filter_introduced_channels(raw);
     assert_eq!(filtered.len(), 1, "only the introduced channel survives");
-    assert_eq!(filtered[0].name, "glue");
+    assert_eq!(filtered[0].channel.name, "glue");
 }
 
 #[test]
 fn packages_filter_drops_packages_from_no_intro_channels() {
-    let raw_channels: Vec<DiscoveredChannel> =
+    let raw_channels: Vec<ListedChannel> =
         serde_json::from_str(CHANNELS_MIXED).expect("channels fixture parses");
     let filtered_channels = filter_introduced_channels(raw_channels);
-    let introduced_names: HashSet<String> =
-        filtered_channels.iter().map(|c| c.name.clone()).collect();
+    let introduced_names: HashSet<String> = filtered_channels
+        .iter()
+        .map(|c| c.channel.name.clone())
+        .collect();
 
     let raw_packages: Vec<DiscoveredPackage> =
         serde_json::from_str(PACKAGES_MIXED).expect("packages fixture parses");
@@ -48,7 +50,7 @@ fn packages_filter_drops_packages_from_no_intro_channels() {
 /// no per-channel parser drift between Discovery and libguix.
 #[test]
 fn subscription_snippet_parses_to_same_channel_as_libguix() {
-    let raw: Vec<DiscoveredChannel> = serde_json::from_str(CHANNELS_MIXED).expect("fixture parses");
+    let raw: Vec<ListedChannel> = serde_json::from_str(CHANNELS_MIXED).expect("fixture parses");
     let glue = raw
         .iter()
         .find(|c| c.name == "glue")

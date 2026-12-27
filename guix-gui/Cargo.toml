@@ -30,8 +30,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # with one line per percentage tick.
 vt100 = "0.16"
 # App metadata (icons + screenshots) fetched from Flathub / Debian.
-# Opt-in via settings — `rustls-tls` avoids a system OpenSSL dep so the
-# Guix build closure stays small.
+# `rustls-tls` avoids a system OpenSSL dep so the Guix build closure stays small.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 url = "2"
 # Internationalization — Fluent catalogues embedded via rust-embed, locale

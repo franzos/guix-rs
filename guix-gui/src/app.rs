@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use iced::theme::Palette;
-use iced::widget::{button, column, container, row, scrollable, svg, text, tooltip, Column, Space};
+use iced::widget::{
+    button, column, container, image, row, scrollable, svg, text, tooltip, Column, Space,
+};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use libguix::{
     CancelHandle, Channel, ChannelOp, Guix, GuixError, InstalledPackage, KnownBug, Operation,
@@ -70,10 +72,10 @@ pub struct App {
     /// name; `None` value means "in-flight", `Some` is the result
     /// (which may itself be empty if both sources missed).
     pub metadata_cache: HashMap<String, Option<AppMetadata>>,
-    /// Active screenshot lightbox. Bytes are cloned from the metadata
+    /// Active screenshot lightbox. The handle is cloned from the metadata
     /// cache when opened so the overlay survives cache eviction
     /// (e.g. toggling sources mid-view).
-    pub lightbox: Option<Vec<u8>>,
+    pub lightbox: Option<image::Handle>,
     /// Icon-only cache for the Home tab — separate from `metadata_cache`
     /// so the heavyweight screenshot fetch isn't triggered just to
     /// populate tile thumbnails.
@@ -85,7 +87,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum IconCacheEntry {
     Loading,
-    Done(Option<Vec<u8>>),
+    Done(Option<image::Handle>),
 }
 
 pub struct ActiveOp {
@@ -326,7 +328,7 @@ pub enum Message {
     HomeAppClicked(String),
     HomeIconLoaded {
         name: String,
-        bytes: Carrier<Option<Vec<u8>>>,
+        icon: Option<image::Handle>,
     },
     ClearMetadataCacheClicked,
     MetadataCacheCleared(Result<(), String>),
@@ -335,7 +337,7 @@ pub enum Message {
     AppMetadataDebianToggled(bool),
     /// `None` follows the system locale; `Some(tag)` is a BCP-47 override.
     LanguageSelected(Option<String>),
-    LightboxOpened(Carrier<Vec<u8>>),
+    LightboxOpened(image::Handle),
     LightboxClosed,
     OpenUrl(String),
 
@@ -1240,9 +1242,8 @@ impl App {
                 self.search.pending_select = Some(name.clone());
                 self.update(Message::SearchInputChanged(name))
             }
-            Message::HomeIconLoaded { name, bytes } => {
-                let result = bytes.take().unwrap_or(None);
-                self.home_icons.insert(name, IconCacheEntry::Done(result));
+            Message::HomeIconLoaded { name, icon } => {
+                self.home_icons.insert(name, IconCacheEntry::Done(icon));
                 Task::none()
             }
             Message::ClearMetadataCacheClicked => {
@@ -1316,10 +1317,8 @@ impl App {
                 self.metadata_cache.clear();
                 Task::none()
             }
-            Message::LightboxOpened(c) => {
-                if let Some(bytes) = c.take() {
-                    self.lightbox = Some(bytes);
-                }
+            Message::LightboxOpened(handle) => {
+                self.lightbox = Some(handle);
                 Task::none()
             }
             Message::LightboxClosed => {
@@ -1820,13 +1819,10 @@ impl App {
             let name_for_fetch = ra.name.to_string();
             let name_for_msg = ra.name.to_string();
             tasks.push(Task::perform(
-                async move {
-                    let bytes = client.fetch_icon(&name_for_fetch).await;
-                    Carrier::new(bytes)
-                },
-                move |bytes| Message::HomeIconLoaded {
+                async move { client.fetch_icon(&name_for_fetch).await },
+                move |icon| Message::HomeIconLoaded {
                     name: name_for_msg.clone(),
-                    bytes,
+                    icon,
                 },
             ));
         }
@@ -2112,8 +2108,8 @@ impl App {
 
         if self.active_op.is_some() {
             self.view_overlay()
-        } else if let Some(bytes) = &self.lightbox {
-            self.view_lightbox(bytes)
+        } else if let Some(handle) = &self.lightbox {
+            Self::view_lightbox(handle)
         } else {
             main
         }
@@ -2141,27 +2137,8 @@ impl App {
         Some(container(card).padding(iced::padding::bottom(16)).into())
     }
 
-    fn view_lightbox<'a>(&'a self, bytes: &'a [u8]) -> Element<'a, Message> {
-        use iced::widget::image as iced_image;
-        if !crate::app_metadata::is_supported_image(bytes) {
-            let close_btn = button(text(crate::t!("app-lightbox-close")).size(13))
-                .padding([8, 16])
-                .style(styles::btn_secondary)
-                .on_press(Message::LightboxClosed);
-            let header = row![Space::new().width(Length::Fill), close_btn].padding(12);
-            let msg = container(text(crate::t!("app-lightbox-no-image")).size(14))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill);
-            return container(column![header, msg].spacing(0))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(styles::card)
-                .into();
-        }
-        let handle = iced_image::Handle::from_bytes(bytes.to_vec());
-        let img = iced_image(handle)
+    fn view_lightbox(handle: &image::Handle) -> Element<'_, Message> {
+        let img = image(handle.clone())
             .width(Length::Fill)
             .height(Length::Fill)
             .content_fit(iced::ContentFit::Contain);

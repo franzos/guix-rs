@@ -94,13 +94,10 @@ fn tile<'a>(app: &'a App, ra: &'static RecommendedApp) -> Element<'a, Message> {
 
     let icon: Element<'a, Message> = if app.settings.app_metadata.enabled {
         match app.home_icons.get(ra.name) {
-            Some(IconCacheEntry::Done(Some(bytes))) => {
-                let handle = image::Handle::from_bytes(bytes.clone());
-                image(handle)
-                    .width(Length::Fixed(ICON_SIZE))
-                    .height(Length::Fixed(ICON_SIZE))
-                    .into()
-            }
+            Some(IconCacheEntry::Done(Some(handle))) => image(handle.clone())
+                .width(Length::Fixed(ICON_SIZE))
+                .height(Length::Fixed(ICON_SIZE))
+                .into(),
             _ => crate::fallback_icon::fallback_icon(ra.name, ICON_SIZE),
         }
     } else {
