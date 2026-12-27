@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +19,7 @@ use crate::{trace_debug, trace_warn};
 
 const STDERR_RING_BYTES: usize = 64 * 1024;
 
-/// Bounded wait for the SIGINT-induced reply so the in-flight slot
-/// drains before we return.
+/// How long a timed-out request may take to answer the SIGINT.
 const SIGINT_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -32,12 +30,10 @@ pub struct Repl {
 struct Inner {
     tx: mpsc::Sender<Request>,
     stderr_ring: Arc<Mutex<StderrRing>>,
-    timeout: Duration,
     child_pid: u32,
-    /// Paired with the Scheme-side `%guix-rs-in-eval?` flag — both layers
-    /// are required for SIGINT cancellation. See NOTES.md.
-    in_flight: Arc<AtomicBool>,
-    _writer_task: JoinHandle<()>,
+    /// Held across check and `kill`. See NOTES.md "SIGINT cancellation".
+    search_running: Arc<std::sync::Mutex<bool>>,
+    _actor_task: JoinHandle<()>,
     _reader_task: JoinHandle<()>,
     _stderr_task: JoinHandle<()>,
 }
@@ -75,11 +71,29 @@ enum EvalMode {
     Persistent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Eval,
+    /// The only kind `interrupt()` stops.
+    Search,
+    /// Has no time limit: interrupting it leaves modules half-loaded.
+    Warmup,
+}
+
+type Reply = Result<lexpr::Value, GuixError>;
+
 struct Request {
+    kind: RequestKind,
     mode: EvalMode,
     modules: Vec<String>,
     form: String,
-    reply: oneshot::Sender<Result<lexpr::Value, GuixError>>,
+    reply: oneshot::Sender<Reply>,
+}
+
+enum Outcome {
+    Reply(Reply),
+    /// The REPL can't take another request.
+    Dead(GuixError),
 }
 
 async fn err_with_tail(msg: String, ring: &Arc<Mutex<StderrRing>>) -> GuixError {
@@ -91,7 +105,8 @@ async fn err_with_tail(msg: String, ring: &Arc<Mutex<StderrRing>>) -> GuixError 
 }
 
 impl Repl {
-    /// `timeout` is per-eval; a timeout doesn't kill the repl.
+    /// `timeout` applies to each request from the moment it runs, except
+    /// warmup. See NOTES.md "Time limits and replacement".
     pub(crate) fn spawn(binary: PathBuf, timeout: Duration) -> Result<Self, GuixError> {
         let mut child: Child = Command::new(&binary)
             .arg("repl")
@@ -124,24 +139,21 @@ impl Repl {
             .take()
             .ok_or_else(|| GuixError::repl("failed to capture repl stderr"))?;
 
-        let (frame_tx, mut frame_rx) = mpsc::channel::<String>(64);
+        let (frame_tx, frame_rx) = mpsc::channel::<String>(64);
         let stderr_ring = Arc::new(Mutex::new(StderrRing::default()));
 
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut framer = Framer::new();
-            let mut buf = String::new();
+            let mut buf = Vec::new();
             loop {
                 buf.clear();
-                let n = match reader.read_line(&mut buf).await {
-                    Ok(n) => n,
-                    Err(_) => break,
-                };
-                if n == 0 {
-                    break;
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
                 }
                 let mut frames = Vec::new();
-                framer.feed(&buf, &mut frames);
+                framer.feed(&String::from_utf8_lossy(&buf), &mut frames);
                 for f in frames {
                     if frame_tx.send(f).await.is_err() {
                         return;
@@ -154,12 +166,13 @@ impl Repl {
             let ring = stderr_ring.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
+                let mut buf = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf);
                             trace_debug!(target: "libguix::repl", "stderr: {}", line.trim_end());
                             ring.lock().await.push_line(&line);
                         }
@@ -168,132 +181,48 @@ impl Repl {
             })
         };
 
-        let (req_tx, mut req_rx) = mpsc::channel::<Request>(16);
-        let in_flight = Arc::new(AtomicBool::new(false));
-        let writer_task = {
-            let ring = stderr_ring.clone();
-            let in_flight = in_flight.clone();
-            tokio::spawn(async move {
-                let mut stdin = stdin;
-                let _child = child;
-
-                // Eat the `(repl-version …)` banner so it isn't mis-delivered.
-                match frame_rx.recv().await {
-                    Some(banner) => {
-                        trace_debug!(target: "libguix::repl", "banner: {}", banner);
-                        let _ = banner;
-                    }
-                    None => return,
-                }
-
-                // Guarded SIGINT handler — only raises while %guix-rs-in-eval?
-                // is #t. See NOTES.md "SIGINT cancellation".
-                //
-                // lexpr only reads the R6RS form of `\x…;` string escapes.
-                //
-                // We also pre-allocate the `libguix-rs` persistent
-                // namespace here so persistent-mode evals can target it
-                // immediately. The helper scripts are primed into it right
-                // after the init reply (see below).
-                let init = "(begin \
-                            (read-enable 'r6rs-hex-escapes) \
-                            (define %guix-rs-in-eval? #f) \
-                            (define %libguix-rs-module \
-                              (let ((m (make-module))) \
-                                (beautify-user-module! m) m)) \
-                            (sigaction SIGINT \
-                              (lambda (sig) \
-                                (when %guix-rs-in-eval? \
-                                  (scm-error 'signal #f \"Interrupted\" '() #f)))))\n";
-                if stdin.write_all(init.as_bytes()).await.is_err() {
-                    return;
-                }
-                if stdin.flush().await.is_err() {
-                    return;
-                }
-                // Eat the init form's `(values …)` reply.
-                let _ = frame_rx.recv().await;
-
-                // Prime the persistent helpers directly against the TOP
-                // module (raw write, not wrap_expr) so `%libguix-rs-module`
-                // is bound; `catch #t` keeps a broken guix from bricking the
-                // REPL — Fresh-mode search stays independent of this module.
-                let channel_helper = include_str!("channel_ops.scm");
-                let installed_helper = include_str!("installed_ops.scm");
-                let prime = format!(
-                    "(catch #t \
-                       (lambda () \
-                         (for-each \
-                           (lambda (iface) \
-                             (module-use! %libguix-rs-module (resolve-interface iface))) \
-                           '((guix read-print) (guix channels) (guix profiles) \
-                             (guix packages) (guix utils) (guix describe) (gnu packages))) \
-                         (eval '(begin {channel_helper} {installed_helper} #t) %libguix-rs-module) \
-                         #t) \
-                       (lambda (key . args) #f))\n"
-                );
-                if stdin.write_all(prime.as_bytes()).await.is_err() {
-                    return;
-                }
-                if stdin.flush().await.is_err() {
-                    return;
-                }
-                // Eat the prime form's single (values …) reply.
-                let _ = frame_rx.recv().await;
-
-                while let Some(Request {
-                    mode,
-                    modules,
-                    form,
-                    reply,
-                }) = req_rx.recv().await
-                {
-                    // RAII guard pairs with Scheme-side `%guix-rs-in-eval?`.
-                    struct InFlightGuard<'a>(&'a AtomicBool);
-                    impl Drop for InFlightGuard<'_> {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::Release);
-                        }
-                    }
-                    in_flight.store(true, Ordering::Release);
-                    let guard = InFlightGuard(&in_flight);
-                    let res =
-                        handle_one(&mut stdin, &mut frame_rx, &ring, mode, &modules, &form).await;
-                    drop(guard);
-                    let _ = reply.send(res);
-                }
-            })
+        let (req_tx, req_rx) = mpsc::channel::<Request>(16);
+        let search_running = Arc::new(std::sync::Mutex::new(false));
+        let actor = Actor {
+            stdin,
+            _child: child,
+            child_pid,
+            frames: frame_rx,
+            stderr_ring: stderr_ring.clone(),
+            timeout,
+            search_running: search_running.clone(),
         };
+        let actor_task = tokio::spawn(actor.run(req_rx));
 
         Ok(Repl {
             inner: Arc::new(Inner {
                 tx: req_tx,
                 stderr_ring,
-                timeout,
                 child_pid,
-                in_flight,
-                _writer_task: writer_task,
+                search_running,
+                _actor_task: actor_task,
                 _reader_task: reader_task,
                 _stderr_task: stderr_task,
             }),
         })
     }
 
-    /// SIGINT the in-flight eval. No-op if idle — SIGINT against an idle
-    /// REPL escapes the per-eval handler and kills the subprocess.
-    /// See NOTES.md "SIGINT cancellation".
+    /// Stops the running search. No-op while idle or while another kind of
+    /// request runs. See NOTES.md "SIGINT cancellation".
     pub fn interrupt(&self) -> Result<(), GuixError> {
-        if !self.inner.in_flight.load(Ordering::Acquire) {
+        let search_running = self
+            .inner
+            .search_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*search_running {
             return Ok(());
         }
-        let pid = i32::try_from(self.inner.child_pid)
-            .map_err(|_| GuixError::repl(format!("invalid child pid {}", self.inner.child_pid)))?;
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGINT,
-        )
-        .map_err(|e| GuixError::repl(format!("kill: {e}")))?;
-        Ok(())
+        sigint(self.inner.child_pid)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.tx.is_closed()
     }
 
     /// String literals in `form` are read with `r6rs-hex-escapes` on
@@ -303,11 +232,13 @@ impl Repl {
     }
 
     /// Forces every `(gnu packages …)` submodule to load and builds the
-    /// `find-packages-by-name` index used by search. ~10-15 s cold.
-    /// See NOTES.md "Warmup must fully prime submodules".
+    /// `find-packages-by-name` index used by search. ~10-15 s cold, answered
+    /// at once afterwards. See NOTES.md "Warmup must fully prime submodules".
     pub async fn warmup(&self) -> Result<(), GuixError> {
         let _ = self
-            .eval_with_modules(
+            .eval_dispatch(
+                RequestKind::Warmup,
+                EvalMode::Fresh,
                 &["(gnu packages)", "(guix packages)"],
                 "(begin (fold-packages (lambda (_ acc) acc) #t) (find-packages-by-name \"\") #t)",
             )
@@ -319,7 +250,8 @@ impl Repl {
     /// initialised at spawn. State (definitions, imports) persists across
     /// calls. Used by channels.rs and (Phase 5) config.rs.
     pub async fn eval_persistent(&self, form: &str) -> Result<lexpr::Value, GuixError> {
-        self.eval_dispatch(EvalMode::Persistent, &[], form).await
+        self.eval_dispatch(RequestKind::Eval, EvalMode::Persistent, &[], form)
+            .await
     }
 
     /// Evaluates in a fresh module — see NOTES.md "Fresh-module isolation".
@@ -328,147 +260,267 @@ impl Repl {
         modules: &[&str],
         form: &str,
     ) -> Result<lexpr::Value, GuixError> {
-        self.eval_dispatch(EvalMode::Fresh, modules, form).await
+        self.eval_dispatch(RequestKind::Eval, EvalMode::Fresh, modules, form)
+            .await
+    }
+
+    pub(crate) async fn eval_search(
+        &self,
+        modules: &[&str],
+        form: &str,
+    ) -> Result<lexpr::Value, GuixError> {
+        self.eval_dispatch(RequestKind::Search, EvalMode::Fresh, modules, form)
+            .await
     }
 
     async fn eval_dispatch(
         &self,
+        kind: RequestKind,
         mode: EvalMode,
         modules: &[&str],
         form: &str,
-    ) -> Result<lexpr::Value, GuixError> {
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .tx
-            .send(Request {
-                mode,
-                modules: modules.iter().map(|s| (*s).to_owned()).collect(),
-                form: form.to_owned(),
-                reply: tx,
-            })
-            .await
-            .map_err(|_| -> GuixError {
-                GuixError::ReplProtocol {
-                    message: "repl actor channel closed".into(),
-                    stderr_tail: String::new(),
-                }
-            })?;
-
-        // Pinned so we can await it again after a timeout-induced SIGINT.
-        let mut rx = Box::pin(rx);
-        let res = time::timeout(self.inner.timeout, &mut rx).await;
-        match res {
-            Ok(Ok(v)) => v,
-            Ok(Err(_)) => Err(self.repl_err("repl actor dropped reply").await),
-            Err(_) => {
-                // SIGINT the eval and wait briefly for the unwound
-                // reply — without this the next request queues behind a
-                // never-clearing in-flight slot and looks like a deadlock.
-                let _ = self.interrupt();
-                let _ = time::timeout(SIGINT_DRAIN_GRACE, &mut rx).await;
-                Err(self
-                    .repl_err(format!(
-                        "repl did not respond within {}s",
-                        self.inner.timeout.as_secs_f64()
-                    ))
-                    .await)
-            }
+    ) -> Reply {
+        if !Framer::is_complete(form) {
+            return Err(GuixError::repl(format!("incomplete form: {form}")));
+        }
+        let (reply, rx) = oneshot::channel();
+        let request = Request {
+            kind,
+            mode,
+            modules: modules.iter().map(|s| (*s).to_owned()).collect(),
+            form: form.to_owned(),
+            reply,
+        };
+        if self.inner.tx.send(request).await.is_err() {
+            return Err(self.repl_err("repl actor channel closed").await);
+        }
+        match rx.await {
+            Ok(reply) => reply,
+            Err(_) => Err(self.repl_err("repl actor dropped reply").await),
         }
     }
 
-    async fn repl_err<S: Into<String>>(&self, message: S) -> GuixError {
-        let tail = self.inner.stderr_ring.lock().await.snapshot();
-        GuixError::ReplProtocol {
-            message: message.into(),
-            stderr_tail: tail,
-        }
+    async fn repl_err(&self, message: &str) -> GuixError {
+        err_with_tail(message.into(), &self.inner.stderr_ring).await
     }
 }
 
-async fn handle_one(
-    stdin: &mut ChildStdin,
-    frame_rx: &mut mpsc::Receiver<String>,
-    stderr_ring: &Arc<Mutex<StderrRing>>,
-    mode: EvalMode,
-    modules: &[String],
-    form: &str,
-) -> Result<lexpr::Value, GuixError> {
-    let payload = wrap_expr(mode, modules, form);
-    let mut bytes = payload.into_bytes();
-    bytes.push(b'\n');
+fn sigint(pid: u32) -> Result<(), GuixError> {
+    let pid =
+        i32::try_from(pid).map_err(|_| GuixError::repl(format!("invalid child pid {pid}")))?;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .map_err(|e| GuixError::repl(format!("kill: {e}")))
+}
 
-    if let Err(e) = stdin.write_all(&bytes).await {
-        return Err(err_with_tail(format!("write: {e}"), stderr_ring).await);
-    }
-    if let Err(e) = stdin.flush().await {
-        return Err(err_with_tail(format!("flush: {e}"), stderr_ring).await);
-    }
+struct Actor {
+    stdin: ChildStdin,
+    /// Killed on drop. Unreaped until then, so `child_pid` stays valid.
+    _child: Child,
+    child_pid: u32,
+    frames: mpsc::Receiver<String>,
+    stderr_ring: Arc<Mutex<StderrRing>>,
+    timeout: Duration,
+    search_running: Arc<std::sync::Mutex<bool>>,
+}
 
-    // One `(values …)` per request; defensively skip stray banner frames.
-    let mut waited = 0;
-    while let Some(frame) = frame_rx.recv().await {
-        waited += 1;
-        if waited > 128 {
-            return Err(
-                err_with_tail("too many frames waiting for reply".into(), stderr_ring).await,
-            );
+impl Actor {
+    async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
+        let failed = self.serve(&mut requests).await;
+        // Close first: a caller that retries on the error must see a closed REPL.
+        requests.close();
+        if let Some((reply, err)) = failed {
+            let _ = reply.send(Err(err));
         }
-        let parsed = match lexpr::from_str(&frame) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(err_with_tail(
-                    format!("frame parse: {e}; raw: {frame:?}"),
-                    stderr_ring,
-                )
-                .await);
-            }
-        };
-        match classify(&parsed) {
-            FrameKind::Banner => continue,
-            FrameKind::NonSelfQuoting | FrameKind::Empty => return Ok(lexpr::Value::Null),
-            FrameKind::Value(v) => return Ok(v),
-            FrameKind::Exception(s) => {
-                return Err(err_with_tail(format!("guile exception: {s}"), stderr_ring).await);
-            }
-            FrameKind::Unknown => {
-                trace_warn!(target: "libguix::repl", "unknown frame: {}", frame);
+        while let Some(request) = requests.recv().await {
+            let err = self.err("repl exited before the request ran".into()).await;
+            let _ = request.reply.send(Err(err));
+        }
+    }
+
+    /// Returns when the REPL is unusable or every handle is gone, with the
+    /// request that is still owed an error.
+    async fn serve(
+        &mut self,
+        requests: &mut mpsc::Receiver<Request>,
+    ) -> Option<(oneshot::Sender<Reply>, GuixError)> {
+        self.start().await?;
+        let mut warm = false;
+        loop {
+            let request = tokio::select! {
+                // Frames first, so a stray one can't answer the next request.
+                biased;
+                frame = self.frames.recv() => {
+                    let frame = frame?;
+                    trace_warn!(target: "libguix::repl", "dropped stray frame: {}", frame);
+                    let _ = frame;
+                    continue;
+                }
+                request = requests.recv() => request?,
+            };
+            let is_warmup = request.kind == RequestKind::Warmup;
+            if is_warmup && warm {
+                let _ = request.reply.send(Ok(lexpr::Value::Null));
                 continue;
             }
-        }
-    }
-    Err(err_with_tail("repl stdout closed mid-reply".into(), stderr_ring).await)
-}
 
-/// Linear scan that counts `(` and `)` outside string literals — a coarse
-/// sanity check for `wrap_expr` input. Tracks `\` escapes inside strings.
-fn scheme_parens_balanced(s: &str) -> bool {
-    let mut depth: i32 = 0;
-    let mut in_string = false;
-    let mut escape = false;
-    for c in s.chars() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_string = true,
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
+            self.set_search_running(request.kind == RequestKind::Search);
+            let outcome = if is_warmup {
+                self.handle_one(&request).await
+            } else {
+                self.handle_with_limit(&request, warm).await
+            };
+            self.set_search_running(false);
+
+            match outcome {
+                Outcome::Dead(e) => return Some((request.reply, e)),
+                Outcome::Reply(Err(e)) if is_warmup => return Some((request.reply, e)),
+                Outcome::Reply(reply) => {
+                    warm |= is_warmup;
+                    let _ = request.reply.send(reply);
                 }
             }
-            _ => {}
         }
     }
-    !in_string && depth == 0
+
+    async fn start(&mut self) -> Option<()> {
+        // Eat the `(repl-version …)` banner so it isn't mis-delivered.
+        let banner = self.frames.recv().await?;
+        trace_debug!(target: "libguix::repl", "banner: {}", banner);
+        let _ = banner;
+
+        // Guarded SIGINT handler — only raises while %guix-rs-in-eval?
+        // is #t. See NOTES.md "SIGINT cancellation".
+        //
+        // lexpr only reads the R6RS form of `\x…;` string escapes.
+        //
+        // We also pre-allocate the `libguix-rs` persistent
+        // namespace here so persistent-mode evals can target it
+        // immediately. The helper scripts are primed into it right
+        // after the init reply (see below).
+        let init = "(begin \
+                    (read-enable 'r6rs-hex-escapes) \
+                    (define %guix-rs-in-eval? #f) \
+                    (define %libguix-rs-module \
+                      (let ((m (make-module))) \
+                        (beautify-user-module! m) m)) \
+                    (sigaction SIGINT \
+                      (lambda (sig) \
+                        (when %guix-rs-in-eval? \
+                          (scm-error 'signal #f \"Interrupted\" '() #f)))))\n";
+        self.send(init).await.ok()?;
+        // Eat the init form's `(values …)` reply.
+        self.frames.recv().await?;
+
+        // Prime the persistent helpers directly against the TOP
+        // module (raw write, not wrap_expr) so `%libguix-rs-module`
+        // is bound; `catch #t` keeps a broken guix from bricking the
+        // REPL — Fresh-mode search stays independent of this module.
+        let channel_helper = include_str!("channel_ops.scm");
+        let installed_helper = include_str!("installed_ops.scm");
+        let prime = format!(
+            "(catch #t \
+               (lambda () \
+                 (for-each \
+                   (lambda (iface) \
+                     (module-use! %libguix-rs-module (resolve-interface iface))) \
+                   '((guix read-print) (guix channels) (guix profiles) \
+                     (guix packages) (guix utils) (guix describe) (gnu packages))) \
+                 (eval '(begin {channel_helper} {installed_helper} #t) %libguix-rs-module) \
+                 #t) \
+               (lambda (key . args) #f))\n"
+        );
+        self.send(&prime).await.ok()?;
+        // Eat the prime form's single (values …) reply.
+        self.frames.recv().await?;
+        Some(())
+    }
+
+    async fn handle_with_limit(&mut self, request: &Request, warm: bool) -> Outcome {
+        let limit = self.timeout;
+        let child_pid = self.child_pid;
+        let replied = {
+            let mut outcome = std::pin::pin!(self.handle_one(request));
+            if let Ok(outcome) = time::timeout(limit, &mut outcome).await {
+                return outcome;
+            }
+            let _ = sigint(child_pid);
+            matches!(
+                time::timeout(SIGINT_DRAIN_GRACE, &mut outcome).await,
+                Ok(Outcome::Reply(_))
+            )
+        };
+        let err = self
+            .err(format!(
+                "repl did not respond within {}s",
+                limit.as_secs_f64()
+            ))
+            .await;
+        // Before warmup the SIGINT may have left modules half-loaded.
+        if replied && warm {
+            Outcome::Reply(Err(err))
+        } else {
+            Outcome::Dead(err)
+        }
+    }
+
+    async fn handle_one(&mut self, request: &Request) -> Outcome {
+        let mut payload = wrap_expr(request.mode, &request.modules, &request.form);
+        payload.push('\n');
+        if let Err(e) = self.send(&payload).await {
+            return Outcome::Dead(self.err(format!("write: {e}")).await);
+        }
+
+        // One `(values …)` per request; defensively skip stray banner frames.
+        let mut waited = 0;
+        while let Some(frame) = self.frames.recv().await {
+            waited += 1;
+            if waited > 128 {
+                return Outcome::Dead(self.err("too many frames waiting for reply".into()).await);
+            }
+            let parsed = match lexpr::from_str(&frame) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = self.err(format!("frame parse: {e}; raw: {frame:?}")).await;
+                    return Outcome::Reply(Err(err));
+                }
+            };
+            match classify(&parsed) {
+                FrameKind::Banner => continue,
+                FrameKind::NonSelfQuoting | FrameKind::Empty => {
+                    return Outcome::Reply(Ok(lexpr::Value::Null));
+                }
+                FrameKind::Value(v) => return Outcome::Reply(Ok(v)),
+                FrameKind::Exception(s) => {
+                    let err = self.err(format!("guile exception: {s}")).await;
+                    return Outcome::Reply(Err(err));
+                }
+                FrameKind::Unknown => {
+                    trace_warn!(target: "libguix::repl", "unknown frame: {}", frame);
+                    continue;
+                }
+            }
+        }
+        Outcome::Dead(self.err("repl stdout closed mid-reply".into()).await)
+    }
+
+    async fn send(&mut self, form: &str) -> std::io::Result<()> {
+        self.stdin.write_all(form.as_bytes()).await?;
+        self.stdin.flush().await
+    }
+
+    async fn err(&self, message: String) -> GuixError {
+        err_with_tail(message, &self.stderr_ring).await
+    }
+
+    fn set_search_running(&self, running: bool) {
+        *self
+            .search_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = running;
+    }
 }
 
 /// Fresh-module isolation + per-eval exception handler + dynamic-wind
@@ -482,14 +534,6 @@ fn scheme_parens_balanced(s: &str) -> bool {
 /// strings via `scheme_string`. Passing untrusted input here is a
 /// code-injection bug at the call site.
 fn wrap_expr(mode: EvalMode, modules: &[String], form: &str) -> String {
-    debug_assert!(
-        scheme_parens_balanced(form),
-        "wrap_expr: unbalanced parens in form: {form}"
-    );
-    if !scheme_parens_balanced(form) {
-        #[cfg(feature = "tracing")]
-        tracing::warn!(target: "libguix::repl", "wrap_expr: unbalanced parens in form (proceeding): {form}");
-    }
     let module_expr = match mode {
         EvalMode::Fresh => "(let ((mod (make-module))) (beautify-user-module! mod) mod)",
         EvalMode::Persistent => "%libguix-rs-module",

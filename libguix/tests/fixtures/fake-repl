@@ -1,0 +1,20 @@
+#!/bin/sh
+# Answers the startup forms of `guix repl -t machine`, then runs the
+# `behaviour` file beside the link it was started through.
+dir=${0%/*}
+echo start >> "$dir/starts"
+
+value() { printf '(values (value %s))\n' "$1"; }
+request() { read -r line || exit 0; printf '%s\n' "$line" >> "$dir/requests"; }
+hold() { until [ -e "$dir/$1" ]; do sleep 0.02; done; }
+first() { [ "$(wc -l < "$dir/starts")" -eq 1 ]; }
+
+echo '(repl-version 0 1 1)'
+read -r line
+value 1
+until case $line in *'(lambda (key . args) #f))') true ;; *) false ;; esac; do
+  read -r line || exit 0
+done
+value 1
+
+. "$dir/behaviour"

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use libguix::__test_support::search_eval;
 use libguix::Guix;
 
 #[tokio::test]
@@ -31,9 +32,7 @@ async fn interrupt_cancels_in_flight_eval_and_repl_survives() {
     // eval returns `(exception "…")` => `Err`.
     let repl_for_slow = repl.clone();
     let slow = tokio::spawn(async move {
-        repl_for_slow
-            .eval("(let loop ((i 0)) (loop (+ i 1)))")
-            .await
+        search_eval(&repl_for_slow, &[], "(let loop ((i 0)) (loop (+ i 1)))").await
     });
 
     // Give the writer task a moment to actually send the form to the
@@ -162,16 +161,16 @@ async fn warmup_loads_submodules_so_fold_packages_is_safe_to_interrupt() {
     // queue runs between primitive-eval steps regardless.
     let repl_for_slow = repl.clone();
     let slow = tokio::spawn(async move {
-        repl_for_slow
-            .eval_with_modules(
-                &["(gnu packages)", "(guix packages)"],
-                "(fold-packages
+        search_eval(
+            &repl_for_slow,
+            &["(gnu packages)", "(guix packages)"],
+            "(fold-packages
                    (lambda (_ acc)
                      (let loop ((i 0))
                        (if (< i 100000) (loop (+ i 1)) acc)))
                    0)",
-            )
-            .await
+        )
+        .await
     });
 
     tokio::time::sleep(Duration::from_millis(200)).await;

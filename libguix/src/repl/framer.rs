@@ -4,6 +4,7 @@
 #[derive(Debug, Default)]
 pub(crate) struct Framer {
     depth: i32,
+    stray_close: bool,
     in_string: bool,
     string_escape: bool,
     in_char_first: bool,
@@ -78,6 +79,8 @@ impl Framer {
                         self.in_char_first = true;
                         continue;
                     }
+                    // `#;` comments out one datum, not the line.
+                    ';' => continue,
                     _ => {}
                 }
             }
@@ -95,6 +98,8 @@ impl Framer {
                 ')' => {
                     if self.depth > 0 {
                         self.depth -= 1;
+                    } else {
+                        self.stray_close = true;
                     }
                     if self.depth == 0 && self.started {
                         let frame = std::mem::take(&mut self.buf);
@@ -105,6 +110,18 @@ impl Framer {
                 _ => {}
             }
         }
+    }
+
+    /// Whether text appended to `form` on the same line starts outside it.
+    pub(crate) fn is_complete(form: &str) -> bool {
+        let mut framer = Self::new();
+        framer.feed(form, &mut Vec::new());
+        framer.depth == 0
+            && !framer.stray_close
+            && !framer.in_string
+            && !framer.in_char_first
+            && !framer.in_block_comment
+            && !framer.in_line_comment
     }
 
     #[cfg(test)]
@@ -213,5 +230,37 @@ mod tests {
         f.feed("(foo #", &mut out);
         f.feed("\\( bar)\n", &mut out);
         assert_eq!(out, vec!["(foo #\\( bar)".to_string()]);
+    }
+
+    #[test]
+    fn framer_completeness() {
+        for form in [
+            "42",
+            "()",
+            "(+ 1 2) (+ 3 4)",
+            r#"(string-append ")" "\"(")"#,
+            r"(char->integer #\()",
+            r"(list #\) #\; #\a)",
+            r"#\a",
+            "(a #| ) |# b)",
+            "(a ; )\n b)",
+            "(a) ; b\n",
+            "(a #;(b) c)",
+        ] {
+            assert!(Framer::is_complete(form), "complete: {form}");
+        }
+        for form in [
+            "(a",
+            "(a))",
+            ")(",
+            "(a \"b)",
+            r#"(a "b\")"#,
+            r"(a #\)",
+            r"#\",
+            "(a) #| b",
+            "(a) ; b",
+        ] {
+            assert!(!Framer::is_complete(form), "incomplete: {form}");
+        }
     }
 }

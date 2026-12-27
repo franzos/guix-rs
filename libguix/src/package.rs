@@ -108,6 +108,8 @@ impl PackageOps {
     ) -> Result<SearchFastResult, GuixError> {
         let limit = limit.max(1);
         let repl = self.guix.repl().await?;
+        // Interrupting a search that still loads modules breaks later ones.
+        repl.warmup().await?;
 
         let escaped = scheme_string(query);
         // Result shape: `(truncated? . records)`. `call/cc` bails out of
@@ -190,7 +192,7 @@ impl PackageOps {
         );
 
         let value = repl
-            .eval_with_modules(
+            .eval_search(
                 &[
                     "(gnu packages)",
                     "(guix packages)",

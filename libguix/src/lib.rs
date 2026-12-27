@@ -118,7 +118,7 @@ pub mod __test_support {
     use crate::operation::{spawn_operation_with, ExitClassifier, Operation, ShadowLine};
     use crate::pull::PullOps;
     use crate::system::SystemOps;
-    use crate::Guix;
+    use crate::{Guix, Repl};
 
     pub fn operation_from_command(cmd: Command) -> Result<Operation, GuixError> {
         crate::operation::spawn_operation(cmd)
@@ -145,6 +145,15 @@ pub mod __test_support {
             repl: new_repl_cell(),
             repl_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Evaluates `form` as a search, which [`Repl::interrupt`] can stop.
+    pub async fn search_eval(
+        repl: &Repl,
+        modules: &[&str],
+        form: &str,
+    ) -> Result<lexpr::Value, GuixError> {
+        repl.eval_search(modules, form).await
     }
 
     pub fn pull_ops_with_fake_binary() -> PullOps {
@@ -259,14 +268,20 @@ impl Guix {
         BuildOps::new(self.clone())
     }
 
+    /// The cached REPL, or a new one if there is none or it has ended.
     pub async fn repl(&self) -> Result<Repl, GuixError> {
         let binary = self.binary.clone();
         let timeout = self.repl_timeout;
-        let cell = self
-            .repl
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let cell = {
+            let mut guard = self
+                .repl
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.get().is_some_and(Repl::is_closed) {
+                *guard = Arc::new(tokio::sync::OnceCell::new());
+            }
+            guard.clone()
+        };
         let r = cell
             .get_or_try_init(|| async move { Repl::spawn(binary, timeout) })
             .await?;

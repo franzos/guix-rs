@@ -568,7 +568,7 @@ impl App {
                 self.search.query = q;
                 self.search.query_seq = self.search.query_seq.wrapping_add(1);
                 let seq = self.search.query_seq;
-                // Both flags required — see NOTES.md "SIGINT cancellation".
+                // See NOTES.md "SIGINT cancellation".
                 if self.warmup_done && self.search.searching {
                     if let Some(repl) = self.guix.as_ref().and_then(|g| g.repl_if_ready()) {
                         let _ = repl.interrupt();
@@ -604,9 +604,9 @@ impl App {
                 )
             }
             Message::SearchCompleted { seq, result } => {
-                // Must clear `searching` BEFORE the staleness check —
-                // otherwise the next keystroke fires SIGINT at an idle REPL.
+                // Before the staleness check: a stale reply ends a search too.
                 self.search.searching = false;
+                self.warmup_done |= result.is_ok();
                 if seq != self.search.query_seq {
                     return Task::none();
                 }
@@ -2692,6 +2692,30 @@ pub(crate) mod tests {
              against an idle repl"
         );
         assert!(app.search.results.is_empty());
+    }
+
+    #[test]
+    fn successful_search_marks_warmup_done() {
+        use crate::carrier::Carrier;
+        use libguix::SearchFastResult;
+
+        let mut app = test_app();
+        app.warmup_done = false;
+        let _ = app.update(Message::SearchCompleted {
+            seq: app.search.query_seq,
+            result: Err("boom".into()),
+        });
+        assert!(!app.warmup_done);
+
+        let _ = app.update(Message::SearchCompleted {
+            seq: app.search.query_seq,
+            result: Ok(Carrier::new(SearchFastResult {
+                results: Vec::new(),
+                truncated: false,
+                limit: 0,
+            })),
+        });
+        assert!(app.warmup_done);
     }
 
     /// Pre-warmup keystrokes must not fire `repl.interrupt()`: SIGINT

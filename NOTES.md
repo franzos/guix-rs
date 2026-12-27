@@ -64,21 +64,44 @@ Consume cons cells via `Cons::into_iter()` / `into_pair()` so the `cdr` moves in
 
 Also: `DEFAULT_SEARCH_LIMIT = 200` is enforced server-side via `call-with-current-continuation` inside the Guile snippet. Don't bump it without thinking about the drop story.
 
-### SIGINT cancellation — three layers of guards
+### SIGINT cancellation
 
-`Repl::interrupt()` sends SIGINT to the REPL child to cancel an in-flight eval (e.g. when the user types a new search query). Doing this naively kills the REPL. We have **three layers** that all need to stay in sync:
+`Repl::interrupt()` sends SIGINT to the REPL child to stop a running search, e.g. when the user types a new query. An unguarded SIGINT kills an idle REPL, and one that lands while modules load breaks them. Three layers guard it:
 
-1. **GUI** — only call `interrupt()` when a search is actually in flight (`searching == true`) AND warmup has completed (`warmup_done == true`). Stale `SearchCompleted` replies must still clear `searching`, otherwise a subsequent keystroke fires SIGINT against an idle REPL.
-2. **Rust (`Inner.in_flight: AtomicBool`)** — `interrupt()` early-returns when `in_flight == false`, sidestepping the syscall entirely for the common case. An RAII guard around `handle_one` keeps the flag honest.
-3. **Scheme (`%guix-rs-in-eval?`)** — the SIGINT handler installed in the REPL subprocess only raises an exception when the flag is `#t`. The flag is toggled via `dynamic-wind` **inside** the per-eval `with-exception-handler #:unwind? #t`, so even the kernel-delivery race window between Rust's check and signal arrival is safe: the exception either lands inside our handler scope, or the Scheme handler refuses to raise.
+1. **GUI**: calls `interrupt()` only while `searching` and `warmup_done` are set. A stale `SearchCompleted` still clears `searching`.
+2. **Rust (`Inner.search_running`)**: `interrupt()` does nothing unless the running request is a search. Package search is sent as `RequestKind::Search`; `eval`, `eval_with_modules`, `eval_persistent` and `warmup` can't be interrupted from outside. The mutex is held across check and `kill`, and the flag is cleared before the next request is written.
+3. **Scheme (`%guix-rs-in-eval?`)**: the SIGINT handler only raises while the flag is `#t`. The flag is toggled via `dynamic-wind` **inside** the per-eval `with-exception-handler #:unwind? #t`, so the exception either lands in our handler scope or isn't raised. This covers a signal that arrives before the form starts or after it ends.
 
-All three are needed. Removing any one re-opens the "broken pipe + Guile backtrace" failure mode.
+Layers 2 and 3 are both needed. The actor's own SIGINT on a timeout relies on layer 3 alone.
+
+### Time limits and replacement
+
+The limit (`Guix::with_repl_timeout`, 30 s by default) starts when the actor runs the request, so time in the queue doesn't count. Warmup and the startup forms have no limit. On expiry the actor sends SIGINT, waits up to 2 s for the reply, drops it and returns `repl did not respond within …`.
+
+The actor ends, and the REPL process with it, when:
+
+- a write fails, stdout closes (also while idle), or 128 frames arrive without a reply
+- a warmup fails
+- a timed-out request doesn't answer the SIGINT
+- a request times out before a warmup succeeded, because the SIGINT may have left modules half-loaded
+
+A Guile exception or a frame that doesn't parse is an ordinary error reply; the actor keeps running.
+
+The queue closes before the error goes out. Queued requests fail too, nothing is replayed. `Guix::repl()` starts a new REPL when the cached one is closed, so a caller can retry right away; a `Repl` handle kept from before stays closed.
+
+A frame that arrives while no request runs is logged and dropped.
+
+### Unbalanced forms
+
+A form with an open paren, string, character or comment would swallow the wrapper's closing text and leave the REPL waiting for more input. `Framer::is_complete` checks each form before it is sent and rejects those, stray `)` included. A trailing `;` comment needs its newline.
 
 ### Warmup must fully prime submodules
 
-The ~5000 package definitions live in submodules (`(gnu packages base)`, `(gnu packages abiword)`, …) that Guile loads **lazily** on first reference. `Repl::warmup()` runs `(fold-packages (lambda (_ acc) acc) #t)` to force every submodule to load *before* `warmup_done` flips, followed by `(find-packages-by-name "")`, which builds the by-name index search uses to pair sandboxed variants (a second full traversal when `GUIX_PACKAGE_PATH` is set or the package cache isn't authoritative).
+The ~5000 package definitions live in submodules (`(gnu packages base)`, `(gnu packages abiword)`, …) that Guile loads **lazily** on first reference. `Repl::warmup()` runs `(fold-packages (lambda (_ acc) acc) #t)` to force every submodule to load, followed by `(find-packages-by-name "")`, which builds the by-name index search uses to pair sandboxed variants (a second full traversal when `GUIX_PACKAGE_PATH` is set or the package cache isn't authoritative).
 
 If warmup only did `(use-modules (gnu packages))`, the user's first real `fold-packages` walk would still trigger lazy loading — and a mid-walk SIGINT would corrupt the module cache (Guile's loader marks the failed module as "failed to load: Interrupted", and downstream packages get `unbound variable` errors that look catastrophic in the GUI). Don't downgrade warmup.
+
+`search_fast_limited` awaits `warmup()` before it sends the search. An actor that is already warm answers without evaluating anything. If warmup fails, the REPL is replaced and the next search warms up the new one.
 
 Warmup is ~10–15 s on a truly cold host, ~1–2 s when Guile's `.go` cache is warm.
 
@@ -212,6 +235,6 @@ Guix renders progress bars with `▕███▏` (Unicode) or `[####]` (ASCII).
 - Cancel button does nothing → check the op kind. pkexec'd ops can't be cancelled by design; the button is disabled with a tooltip.
 - Stack overflow on big inputs → suspect `lexpr` recursive drop; consume via `into_iter()` / `into_pair()`.
 - Reconfigure fails with `unbound variable` / `no code for module` → it's the system-guix vs pulled-guix split. Bootstrap with `sudo guix system reconfigure -L …` once; the GUI surfaces this hint.
-- Search shows a wall of `unbound variable` errors → REPL module cache was corrupted by SIGINT mid-`fold-packages`. Warmup should prevent this; if it doesn't, the safe recovery is to clear the query and retype. Real fix is to ensure warmup completes `fold-packages` before `warmup_done` flips.
+- Search shows a wall of `unbound variable` errors → a SIGINT hit the REPL while it loaded package modules. Only searches are interruptible and they run after warmup, so look for a search that bypasses `search_fast_limited` or a warmup that skips `fold-packages`.
 - GUI panics at startup with wayland `dlopen` error → run inside the direnv shell.
 
