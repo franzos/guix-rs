@@ -343,7 +343,7 @@ mod tests {
     use libguix::ProgressEvent;
 
     fn fake_op(stage_events: &[ProgressEvent]) -> (App, ActiveOp) {
-        let (app, _) = App::new();
+        let app = crate::app::tests::test_app();
         let kind = crate::operation_subscription::OpKind::Pull;
         let mut progress = ProgressSummary::new();
         for e in stage_events {

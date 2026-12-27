@@ -18,6 +18,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// Helper: drain events with a wall-clock deadline so a stuck pipe
 /// doesn't hang the test runner.
+#[cfg(feature = "live-tests")]
 async fn drain_with_timeout(op: &mut libguix::Operation, total: Duration) -> Vec<ProgressEvent> {
     let deadline = tokio::time::Instant::now() + total;
     let mut out = Vec::new();
@@ -193,13 +194,12 @@ exit 1
 /// Forgiving smoke test against a real `guix`. We start `install`
 /// for the tiny `hello` package, give it a brief moment to emit
 /// *something*, then cancel — same pattern as
-/// `pull_repl_spawns_against_real_guix`. We do **not** wait for the
-/// install to complete, so the user's profile stays untouched in
-/// practice (the daemon may have started a build computation but no
-/// new generation is written until `guix-package` finalises).
+/// `pull_repl_spawns_against_real_guix`. The install targets a temporary
+/// profile.
 ///
 /// We assert only that the plumbing produced at least one event and
 /// reaches an `ExitSummary`. Skipped if `guix` is unavailable.
+#[cfg(feature = "live-tests")]
 #[tokio::test(flavor = "multi_thread")]
 async fn install_spawns_against_real_guix() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,6 +210,8 @@ async fn install_spawns_against_real_guix() {
             return;
         }
     };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let g = g.with_profile(tmp.path().join("profile"));
 
     let mut op = match g.package().install(&["hello"]) {
         Ok(op) => op,

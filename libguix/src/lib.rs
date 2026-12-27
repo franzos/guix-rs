@@ -132,15 +132,18 @@ pub mod __test_support {
         SystemOps::new_for_tests()
     }
 
-    pub fn pull_ops_with_fake_binary() -> PullOps {
-        let g = Guix {
-            binary: PathBuf::from("/nonexistent/fake-guix"),
+    pub fn guix_with_binary(binary: PathBuf) -> Guix {
+        Guix {
+            binary,
             version: "0".into(),
             profile: None,
             repl: new_repl_cell(),
             repl_timeout: Duration::from_secs(30),
-        };
-        PullOps::new(g)
+        }
+    }
+
+    pub fn pull_ops_with_fake_binary() -> PullOps {
+        PullOps::new(guix_with_binary(PathBuf::from("/nonexistent/fake-guix")))
     }
 }
 

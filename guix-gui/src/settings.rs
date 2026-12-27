@@ -111,6 +111,9 @@ impl Default for AppMetadataSettings {
 
 impl Settings {
     pub fn default_path() -> Option<PathBuf> {
+        if cfg!(test) {
+            return None;
+        }
         ProjectDirs::from("", "", "guix-gui").map(|d| d.config_dir().join("config.json"))
     }
 
@@ -227,6 +230,11 @@ mod tests {
         assert!(s.source_config_path.is_none());
         assert!(s.custom_load_paths.is_empty());
         assert!(!s.show_log_by_default);
+    }
+
+    #[test]
+    fn tests_never_touch_the_real_settings_file() {
+        assert_eq!(Settings::default_path(), None);
     }
 
     #[test]

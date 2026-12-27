@@ -367,6 +367,19 @@ impl App {
                 let _ = settings.save();
             }
         }
+        let boot = Task::perform(
+            async {
+                Guix::discover()
+                    .await
+                    .map(Carrier::new)
+                    .map_err(|e| format!("{e}"))
+            },
+            Message::DiscoveryComplete,
+        );
+        (Self::from_settings(settings), boot)
+    }
+
+    fn from_settings(settings: Settings) -> Self {
         // Every launch lands on Home — the discover surface is the
         // intended entry point, not whichever tab the user happened to
         // close on. `Tab` is no longer persisted in `Settings`.
@@ -394,7 +407,7 @@ impl App {
                 danger: styles::DANGER,
             },
         );
-        let state = Self {
+        Self {
             guix: None,
             discovery_error: None,
             active_tab,
@@ -426,17 +439,7 @@ impl App {
             lightbox: None,
             home_icons: HashMap::new(),
             session: SessionType::from_env_value(std::env::var("XDG_SESSION_TYPE").ok().as_deref()),
-        };
-        let boot = Task::perform(
-            async {
-                Guix::discover()
-                    .await
-                    .map(Carrier::new)
-                    .map_err(|e| format!("{e}"))
-            },
-            Message::DiscoveryComplete,
-        );
-        (state, boot)
+        }
     }
 
     pub fn title(&self) -> String {
@@ -2457,8 +2460,53 @@ pub(crate) fn build_search_error(details: String) -> SearchError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+
+    use tempfile::TempDir;
+
     use super::*;
+
+    static FAKE_PROFILE: OnceLock<TempDir> = OnceLock::new();
+
+    fn fake_profile() -> &'static Path {
+        FAKE_PROFILE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let bin = dir.path().join("bin");
+                std::fs::create_dir(&bin).expect("mkdir bin");
+                let guix = bin.join("guix");
+                std::fs::write(&guix, "#!/bin/sh\nexit 1\n").expect("write guix");
+                std::fs::set_permissions(&guix, Permissions::from_mode(0o755)).expect("chmod");
+                std::env::set_var("GUIX_PROFILE", dir.path());
+                dir
+            })
+            .path()
+    }
+
+    pub(crate) fn test_app() -> App {
+        fake_profile();
+        let mut settings = Settings::default();
+        settings.app_metadata.enabled = false;
+        App::from_settings(settings)
+    }
+
+    #[test]
+    fn test_app_never_resolves_the_host_guix() {
+        let mut app = test_app();
+        app.guix = Some(libguix::__test_support::guix_with_binary(PathBuf::from(
+            "/nonexistent/guix",
+        )));
+        app.active_op = Some(finished_pull_op(Some(0), false));
+        let _ = app.update(Message::Progress(OpEvent::Finished));
+
+        assert_eq!(
+            app.guix.as_ref().expect("guix").binary(),
+            fake_profile().join("bin/guix")
+        );
+    }
 
     #[test]
     fn user_ops_support_cancel() {
@@ -2487,7 +2535,7 @@ mod tests {
 
     #[test]
     fn swap_finished_invalidates_installed_by_channel_cache() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.installed_by_channel = Some(HashMap::new());
         app.active_op = Some(ActiveOp {
             id: OpId(1),
@@ -2550,7 +2598,7 @@ mod tests {
     /// code path and assert the function returns without panic.
     #[test]
     fn tick_subscription_active_during_running_op() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.active_op = Some(ActiveOp {
             id: crate::operation_subscription::OpId(1),
             kind: crate::operation_subscription::OpKind::Install,
@@ -2572,7 +2620,7 @@ mod tests {
     #[test]
     fn repl_op_line_filtered_when_debug_off() {
         use crate::operation_subscription::{OpEvent, OpId, OpKind, SharedOp};
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.debug_events = false;
         app.active_op = Some(ActiveOp {
             id: OpId(1),
@@ -2623,7 +2671,7 @@ mod tests {
         use crate::carrier::Carrier;
         use libguix::SearchFastResult;
 
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.search.searching = true;
         app.search.query_seq = 5;
 
@@ -2656,7 +2704,7 @@ mod tests {
     /// before reaching that check.
     #[test]
     fn interrupt_skipped_when_warmup_incomplete() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.warmup_done = false;
         app.search.searching = true;
 
@@ -2698,7 +2746,7 @@ mod tests {
     #[test]
     fn repl_op_line_visible_when_debug_on() {
         use crate::operation_subscription::{OpEvent, OpId, OpKind, SharedOp};
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.debug_events = true;
         app.active_op = Some(ActiveOp {
             id: OpId(1),
@@ -2755,7 +2803,7 @@ mod tests {
     /// Subsequent unrelated events don't clear it.
     #[test]
     fn channel_shadow_event_sets_sticky_flag() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.active_op = Some(finished_pull_op(None, false));
         let batch = vec![
             ProgressEvent::KnownBug(KnownBug::ChannelShadow74396),
@@ -2773,7 +2821,7 @@ mod tests {
     /// flags clear, no rollback offer is raised.
     #[test]
     fn channels_pull_success_clears_pending_and_no_rollback() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.pending_pull_after_write = true;
         app.channels.last_message = Some("toast".into());
         app.active_op = Some(finished_pull_op(Some(0), false));
@@ -2788,7 +2836,7 @@ mod tests {
     /// `InstallRequested` is queued and the pending state clears.
     #[test]
     fn channels_pull_success_fires_install_when_pending() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.pending_pull_after_write = true;
         app.channels.pending_install = Some("nyxt".into());
         app.active_op = Some(finished_pull_op(Some(0), false));
@@ -2808,7 +2856,7 @@ mod tests {
     /// shadow detector didn't trip.
     #[test]
     fn channels_pull_failure_stages_rollback_without_bug() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.pending_pull_after_write = true;
         app.channels.pending_install = Some("emacs".into());
         app.channels.backup_path = Some(PathBuf::from("/tmp/channels.scm.bak"));
@@ -2828,7 +2876,7 @@ mod tests {
     /// the rollback offer carries the bug for the CTA to surface.
     #[test]
     fn channels_pull_failure_surfaces_channel_shadow_bug() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.pending_pull_after_write = true;
         app.channels.backup_path = Some(PathBuf::from("/tmp/channels.scm.bak"));
         app.active_op = Some(finished_pull_op(Some(1), true));
@@ -2841,7 +2889,7 @@ mod tests {
     /// not raise the rollback offer, even on failure.
     #[test]
     fn non_channels_pull_failure_does_not_stage_rollback() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.pending_pull_after_write = false;
         app.active_op = Some(finished_pull_op(Some(1), true));
         let _ = app.update(Message::Progress(OpEvent::Finished));
@@ -2853,7 +2901,7 @@ mod tests {
     /// the pairing.
     #[test]
     fn discover_add_and_install_records_package_name() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         let ch = Channel {
             name: "nonguix".into(),
             url: "https://gitlab.com/nonguix/nonguix".into(),
@@ -2884,7 +2932,7 @@ mod tests {
     /// fires the existing user-pull message.
     #[test]
     fn toast_pull_and_install_sets_state() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         // Without `guix`, FetchUserCatalogClicked is a no-op for the
         // op start, but the channels state mutation still runs.
         let _ = app.update(Message::ChannelsToastPullAndInstallClicked("emacs".into()));
@@ -2896,7 +2944,7 @@ mod tests {
     /// `pending_install` empty.
     #[test]
     fn toast_pull_only_does_not_set_install() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.pending_install = Some("stale".into());
         let _ = app.update(Message::ChannelsToastPullClicked);
         assert!(app.channels.pending_pull_after_write);
@@ -2978,7 +3026,7 @@ mod tests {
     /// is best-effort — Remove still works even if it never completes.
     #[test]
     fn remove_clicked_arms_pending_and_triggers_introspection_fetch() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         assert!(app.channels.installed_by_channel.is_none());
         assert!(!app.channels.installed_by_channel_loading);
         let _ = app.update(Message::ChannelsRemoveClicked("pantherx".into()));
@@ -2994,7 +3042,7 @@ mod tests {
     /// next Remove dialog re-fetches. Adding a channel doesn't.
     #[test]
     fn install_finished_invalidates_installed_by_channel_cache() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         let mut prefilled: HashMap<String, Vec<InstalledPackage>> = HashMap::new();
         prefilled.insert("pantherx".into(), vec![one_pkg("panther-foo")]);
         app.channels.installed_by_channel = Some(prefilled);
@@ -3018,7 +3066,7 @@ mod tests {
     /// the catalog but doesn't touch the user's installed profile.
     #[test]
     fn pull_finished_does_not_invalidate_installed_by_channel_cache() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         let mut prefilled: HashMap<String, Vec<InstalledPackage>> = HashMap::new();
         prefilled.insert("pantherx".into(), vec![one_pkg("panther-foo")]);
         app.channels.installed_by_channel = Some(prefilled);
@@ -3032,7 +3080,7 @@ mod tests {
     /// identical to a real empty result.
     #[test]
     fn installed_by_channel_failure_stores_empty_map() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         let _ = app.update(Message::ChannelsInstalledByChannelLoaded(Err(
             "no guix found".into(),
         )));
@@ -3049,7 +3097,7 @@ mod tests {
     /// channels file state.
     #[test]
     fn rollback_dismissed_clears_offer() {
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.channels.rollback_offer = Some(RollbackOffer {
             backup_path: Some(PathBuf::from("/tmp/x.bak")),
             bug: None,
@@ -3060,7 +3108,7 @@ mod tests {
 
     fn sandbox_app(installed: Vec<InstalledPackage>) -> App {
         use crate::views::search::tests::summary;
-        let (mut app, _) = App::new();
+        let mut app = test_app();
         app.search.results = vec![summary(
             "transmission",
             Some("transmission-sandboxed"),

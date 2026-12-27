@@ -28,10 +28,23 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      # `live-tests` and the GUI crate (Iced/wgpu) are not built here —
-      # the former needs a real `guix` binary; the latter needs the
-      # X11/Wayland/Vulkan stack pinned in `manifest.scm`.
+      # `live-tests` stays off: it needs a real `guix` binary.
       - run: cargo test -p libguix
+
+  gui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          components: clippy
+      # Build dependencies only: the tests open no window, so no X11 or Vulkan.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev
+      - run: cargo check -p guix-gui
+      - run: cargo clippy -p guix-gui --all-targets -- -D warnings
+      - run: cargo test -p guix-gui
 
   fmt:
     runs-on: ubuntu-latest

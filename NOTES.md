@@ -17,9 +17,11 @@ direnv allow             # auto-loaded via .envrc + manifest.scm
 
 # Cargo
 cargo check --workspace
-cargo test --workspace --features live-tests   # live tests hit real `guix`
+cargo test --workspace
 cargo run -p guix-gui
 ```
+
+`live-tests` runs real `guix` operations, pull and install included. Run it in a disposable VM, not on a daily-use machine.
 
 Direnv sets `LD_LIBRARY_PATH=$LIBRARY_PATH` because winit `dlopen`s wayland at runtime — running `cargo` outside the shell crashes the GUI at startup.
 

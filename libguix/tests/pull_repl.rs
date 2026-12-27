@@ -7,6 +7,7 @@ use libguix::{Guix, ProgressEvent};
 
 /// Helper: drain events with a wall-clock deadline so a stuck pipe
 /// doesn't hang the test runner.
+#[cfg(feature = "live-tests")]
 async fn drain_with_timeout(op: &mut libguix::Operation, total: Duration) -> Vec<ProgressEvent> {
     let deadline = tokio::time::Instant::now() + total;
     let mut out = Vec::new();
@@ -32,6 +33,7 @@ async fn drain_with_timeout(op: &mut libguix::Operation, total: Duration) -> Vec
 /// We don't assert exit-success: a real pull would actually run, which
 /// we don't want from a test. We only assert that the plumbing produced
 /// at least one `ProgressEvent` and reaches an `ExitSummary`.
+#[cfg(feature = "live-tests")]
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_repl_spawns_against_real_guix() {
     let g = match Guix::discover().await {
