@@ -5,7 +5,7 @@
              (gnu packages pkg-config)
              (gnu packages tls)
              (gnu packages base)
-             ;; M5 — guix-gui (Iced 0.13 on wgpu): graphics + windowing
+             ;; M5 — guix-gui (Iced 0.14 on wgpu): graphics + windowing
              ;; stack. Iced's default wgpu backend needs Vulkan at run
              ;; time and links libxkbcommon / wayland at build time.
              ;; libX11 / libXcursor / libXi / libXrandr cover the X11
@@ -48,7 +48,7 @@
        gcc-toolchain-with-cc
        pkg-config
        openssl-with-dir
-       ;; guix-gui runtime + build deps (Iced 0.13 / wgpu).
+       ;; guix-gui runtime + build deps (Iced 0.14 / wgpu).
        libxkbcommon
        wayland
        wayland-protocols

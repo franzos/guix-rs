@@ -612,7 +612,7 @@ fn channel_row<'a>(app: &'a App, ch: &'a Channel, writable: bool) -> Element<'a,
 ///
 /// The dialog is informational — it never blocks the Remove. Whether 1
 /// package or 100 are affected, the user can proceed via "Remove
-/// channel anyway". See TODO.md "warn, don't block".
+/// channel anyway".
 fn remove_warning_dialog<'a>(app: &'a App, ch: &'a Channel) -> Option<Element<'a, Message>> {
     if !should_render_remove_warning(
         app.channels.pending_remove.as_deref(),

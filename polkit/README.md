@@ -31,14 +31,15 @@ instead of asking the user to drop into a root shell.
 All actions target the *system* guix at
 `/run/current-system/profile/bin/guix`, not the per-user
 `~/.config/guix/current/bin/guix` — pkexec refuses to exec binaries
-outside trusted paths.
+outside trusted paths. The system guix exists only on Guix System, so
+the actions have no effect on other distros.
 
 The argv constraints scope each action narrowly: without them polkit
-would match either action for *any* invocation of the trusted guix
+would match each action for *any* invocation of the trusted guix
 binary. With them, `system reconfigure`, `pull` and `time-machine` get
 separate grant decisions.
 
-## Install — Guix System (recommended)
+## Install
 
 `/etc/polkit-1/` on Guix System is declared in the system config, not
 mutable at runtime. Ship the policies as a tiny Guix package and extend
@@ -64,22 +65,8 @@ Then `sudo guix system reconfigure ...`. Verify after:
 ```sh
 pkaction --action-id org.libguix.system-reconfigure --verbose
 pkaction --action-id org.libguix.system-pull        --verbose
+pkaction --action-id org.libguix.system-upgrade     --verbose
 ```
-
-## Install — foreign distro (Guix on Debian/Fedora/etc.)
-
-Polkit on a non-Guix host reads action files from
-`/etc/polkit-1/actions/`. As root:
-
-```sh
-sudo cp polkit/org.libguix.system-reconfigure.policy /etc/polkit-1/actions/
-sudo cp polkit/org.libguix.system-pull.policy        /etc/polkit-1/actions/
-sudo chmod 644 /etc/polkit-1/actions/org.libguix.system-*.policy
-sudo chown root:root /etc/polkit-1/actions/org.libguix.system-*.policy
-```
-
-Polkit picks new actions up without a restart. Verify with the same
-`pkaction` calls as above.
 
 ## Authentication agent
 
@@ -102,8 +89,7 @@ pointing here.
 
 ## Uninstall
 
-- Guix System: drop the `simple-service` form, reconfigure.
-- Foreign distro: `sudo rm /etc/polkit-1/actions/org.libguix.system-*.policy`.
+Drop the `simple-service` form, reconfigure.
 
 ## Why custom actions
 
@@ -126,7 +112,7 @@ action to a specific subcommand via argv annotations.
 - pkexec strips most env vars. `libguix` will need to pass
   `--load-path` etc. explicitly if the user's config depends on extra
   channels.
-- The argv constraints in both actions are matched verbatim by polkit.
+- The argv constraints in all three actions are matched verbatim by polkit.
   If a future libguix invocation inserts a flag *between* the guix
   binary and the subcommand (e.g.
   `guix --some-flag system reconfigure …`) the action will stop

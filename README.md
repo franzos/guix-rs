@@ -37,12 +37,6 @@ Or build and run from source:
 cargo run -p guix-gui --release
 ```
 
-For smoke-testing without mutating your real profile, build with the `dev-temp-profile` feature — install/remove will target a temp profile instead of `$GUIX_PROFILE`:
-
-```bash
-cargo run -p guix-gui --release --features dev-temp-profile
-```
-
 ## Translations
 
 The GUI ships in English plus German, Spanish, French, Italian, Brazilian Portuguese, and Simplified Chinese. It follows your system locale by default and falls back to English; you can also override the language in **Settings**, and the switch is live — no restart.
@@ -53,7 +47,7 @@ One caveat: only the English catalogue is hand-written. The rest are machine-tra
 
 ## Build
 
-The repo has a `manifest.scm` that pins every native dep `libguix` and `guix-gui` need — Rust toolchain, `gcc-toolchain` with `CC` set, `pkg-config`, `openssl` with `OPENSSL_DIR` set, plus the X11 / Wayland / Vulkan / fontconfig stack that Iced 0.13 (on wgpu) requires at build and run time.
+The repo has a `manifest.scm` that pins every native dep `libguix` and `guix-gui` need — Rust toolchain, `gcc-toolchain` with `CC` set, `pkg-config`, `openssl` with `OPENSSL_DIR` set, plus the X11 / Wayland / Vulkan / fontconfig stack that Iced 0.14 (on wgpu) requires at build and run time.
 
 ```bash
 guix shell -m manifest.scm -- cargo build --release
@@ -105,14 +99,15 @@ See `libguix/README.md` and `libguix/src/lib.rs` for the full surface.
 
 ## Polkit
 
-Polkit is required **only for the privileged paths** — `SystemOps::reconfigure` and `PullOps::as_root` — both of which need to mutate system state owned by root. Everything else (user-profile install/remove/upgrade, search, generation listing) runs unprivileged against `$GUIX_PROFILE` and needs no agent. (Library consumers that are already root, e.g. an installer on a TTY, can pass `Privilege::AlreadyRoot` to skip polkit entirely — see `libguix/README.md`.)
+Polkit is required **only for the privileged paths** — `SystemOps::reconfigure` / `reconfigure_latest` / `init`, `PullOps::as_root` and `ArchiveOps::authorize` — all of which need to mutate system state owned by root. Everything else (user-profile install/remove/upgrade, search, generation listing) runs unprivileged against `$GUIX_PROFILE` and needs no agent. (Library consumers that are already root, e.g. an installer on a TTY, can pass `Privilege::AlreadyRoot` to skip polkit entirely — see `libguix/README.md`.)
 
-Two custom polkit actions ship under [`polkit/`](polkit):
+Three custom polkit actions ship under [`polkit/`](polkit):
 
 - `org.libguix.system-reconfigure` — permits `/run/current-system/profile/bin/guix system reconfigure …`
-- `org.libguix.system-pull` — permits `/run/current-system/profile/bin/guix pull …` (updates the root catalog at `/var/guix/profiles/per-user/root/current-guix`, which is what `system reconfigure` resolves against)
+- `org.libguix.system-pull` — permits `/run/current-system/profile/bin/guix pull …` (updates the root catalog at `/var/guix/profiles/per-user/root/current-guix`, used by `guix` in a root shell)
+- `org.libguix.system-upgrade` — permits `/run/current-system/profile/bin/guix time-machine …` (used for `time-machine -- system reconfigure …`, which fetches the latest channels and reconfigures with them)
 
-Both are scoped via argv constraints so they only match the specific subcommand, and both use `auth_admin_keep` so successive calls within polkit's grace window don't re-prompt. Full rationale and install instructions are in [`polkit/README.md`](polkit/README.md).
+All three are scoped via argv constraints so they only match the specific subcommand, and all use `auth_admin_keep` so successive calls within polkit's grace window don't re-prompt. Full rationale and install instructions are in [`polkit/README.md`](polkit/README.md).
 
 ### Authentication agent
 
@@ -129,14 +124,14 @@ Pick whichever agent matches your desktop:
 
 ### Install the actions
 
-- **Guix System:** declare the policies via `polkit-service-type`. A reference package (`libguix-polkit`) lives in the [panther channel](https://codeberg.org/gofranz/panther) at `px/packages/libguix.scm` — lift it into any channel. See `polkit/README.md` for the `simple-service` snippet.
-- **Foreign distro:** copy both `.policy` files into `/etc/polkit-1/actions/` as root. Polkit picks them up without a restart.
+The actions apply to Guix System only. Declare the policies via `polkit-service-type`. A reference package (`libguix-polkit`) lives in the [panther channel](https://codeberg.org/gofranz/panther) at `px/packages/libguix.scm` — lift it into any channel. See `polkit/README.md` for the `simple-service` snippet.
 
-Verify either way:
+Verify:
 
 ```sh
 pkaction --action-id org.libguix.system-reconfigure --verbose
 pkaction --action-id org.libguix.system-pull        --verbose
+pkaction --action-id org.libguix.system-upgrade     --verbose
 ```
 
 ## Packaging
@@ -152,7 +147,7 @@ For packagers — the app icon and a reference `.desktop` entry ship under [`ass
 guix shell -m manifest.scm -- cargo test
 ```
 
-`libguix` has a `live-tests` feature that actually shells out to a working `guix` on the host (rather than the controlled subprocess used by default). Off by default; opt in when you want to exercise the real CLI:
+`libguix` has a `live-tests` feature that actually shells out to a working `guix` on the host (rather than the controlled subprocess used by default). Off by default. The tests do real pulls and installs, so run them in a disposable VM, not on a daily-use machine:
 
 ```bash
 guix shell -m manifest.scm -- cargo test -p libguix --features live-tests

@@ -96,7 +96,7 @@ fn resolve_pkexec() -> Option<PathBuf> {
 }
 
 /// Pre-flights pkexec + system-guix existence so the GUI surfaces precise
-/// errors instead of a generic 127. Test override: `LIBGUIX_POLKIT_GUIX`.
+/// errors instead of a generic 127.
 pub(crate) fn pkexec_guix_cmd<I, S>(args: I) -> Result<Command, GuixError>
 where
     I: IntoIterator<Item = S>,
@@ -108,15 +108,10 @@ where
         stderr_tail: "pkexec not found".into(),
     })?;
 
-    let guix = if let Some(p) = std::env::var_os("LIBGUIX_POLKIT_GUIX") {
-        PathBuf::from(p)
-    } else {
-        let p = PathBuf::from(POLKIT_GUIX_PATH);
-        if !p.exists() {
-            return Err(GuixError::NotOnGuixSystem);
-        }
-        p
-    };
+    let guix = Path::new(POLKIT_GUIX_PATH);
+    if !guix.exists() {
+        return Err(GuixError::NotOnGuixSystem);
+    }
 
     let mut c = cmd(pkexec);
     c.kill_on_drop(true);

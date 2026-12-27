@@ -5,7 +5,7 @@
 A Rust workspace with two crates:
 
 - `libguix` — library that drives `guix` from Rust. Subprocess-based; we do **not** link libguile.
-- `guix-gui` — Iced 0.13 front-end. Search, install, remove, list, update. Designed for users on Guix System and foreign distros alike.
+- `guix-gui` — Iced 0.14 front-end. Search, install, remove, list, update. Designed for users on Guix System and foreign distros alike.
 
 There is no daemon, no setuid helper, no embedded Guile. The library talks to `guix` via three subprocess strategies (long-lived REPL, one-shot CLI, streamed operation) and the GUI consumes typed events.
 
@@ -92,7 +92,7 @@ Without it, recutils field names get translated (`Description:` → `Beschreibun
 
 `guix system reconfigure` and `sudo guix pull` (root catalog) require root. We use **polkit + `pkexec`**:
 
-- `.policy` file shipped via the `libguix-polkit` Guix package (panther → `px/packages/libguix.scm`). Installed via `simple-service polkit-service-type` in the user's system config. On foreign distros: copy to `/etc/polkit-1/actions/` manually — see `polkit/README.md`.
+- `.policy` file shipped via the `libguix-polkit` Guix package (panther → `px/packages/libguix.scm`). Installed via `simple-service polkit-service-type` in the user's system config. See `polkit/README.md`.
 - Until the user reconfigures their system to include the policy, pkexec falls back to the generic `org.freedesktop.policykit.exec` action — still works, just no `auth_admin_keep` so each call re-prompts.
 - A polkit auth agent must be running in the user session (`lxqt-policykit-agent`, `polkit-gnome-authentication-agent-1`, etc.). `system.rs::auth_agent_present` does a best-effort `/proc/*/comm` scan against a hard-coded allowlist. False negative? Set `LIBGUIX_SKIP_AGENT_CHECK=1` to bypass.
 
@@ -102,7 +102,7 @@ The polkit action enforces `argv1=system argv2=reconfigure`. `-L` must come **af
 
 ### Cancel cannot stop pkexec'd operations
 
-POSIX permission boundary: after pkexec does `setresuid(0, 0, 0)` and execs guix, the child is RUID/EUID/SUID root. Our non-root GUI's `kill()` returns `EPERM`. No code path fixes this short of a privileged helper daemon, which PLAN.md explicitly rules out.
+POSIX permission boundary: after pkexec does `setresuid(0, 0, 0)` and execs guix, the child is RUID/EUID/SUID root. Our non-root GUI's `kill()` returns `EPERM`. No code path fixes this short of a privileged helper daemon, which this project rules out.
 
 GUI mitigation: the Cancel button is disabled with `CANCEL_PKEXEC_TOOLTIP` for `OpKind::SystemPull` and `OpKind::Reconfigure`. **Don't try to "fix" it by adding more force.**
 
@@ -156,11 +156,11 @@ Unmapped events from the REPL fd-3 stream land as `[repl-op] (raw-sexp)` Line ev
 
 `kill_on_drop(true)` is `SIGKILL` only. SIGKILL-ing a reconfigure mid-`grub-install` is not acceptable. `process::graceful_kill` sends SIGTERM, waits ≤ 5 s, then escalates to SIGKILL. `kill_on_drop` stays on as a panic-safety backstop, but the explicit path is what we want.
 
-## iced 0.13 gotchas
+## iced 0.14 gotchas
 
 - **Tasks with cancellation.** Use `Task::abortable()` + `Handle::abort_on_drop()` for "cancel previous on new input" — store the handle in state; reassigning drops the old one and cancels it. Search uses seq numbers + `interrupt()` instead, mostly for historical reasons; both patterns work.
 - **Live timers.** `view()` only runs when a `Message` dispatches. For an updating elapsed-time string, subscribe to `iced::time::every(Duration::from_secs(1))` while the op is active and emit a no-op `Message::Tick`. The dispatch itself triggers the redraw.
-- **No indeterminate `progress_bar`.** `iced::widget::progress_bar(0.0..=1.0, frac)` exists in 0.13 but has no indeterminate variant. Downloads without a known `bytes_total` render a flat 0.0 bar with a numeric MB label as the activity signal.
+- **No indeterminate `progress_bar`.** `iced::widget::progress_bar(0.0..=1.0, frac)` exists in 0.14 but has no indeterminate variant. Downloads without a known `bytes_total` render a flat 0.0 bar with a numeric MB label as the activity signal.
 - **`view()` is `&self`.** Anything `&mut` (vt100 scrollback offset reads, mtime stats) must happen in `update()` and be cached. Reading the filesystem in `view()` blocks the UI thread; a synchronous syscall per render at 60 fps is a visible stall.
 - **iced text widgets aren't selectable.** `text_editor` is, but rebuilds its `Content` on every state change which kills any in-flight selection. We picked the **Copy button** in the progress overlay — captures `terminal.scrollback() + rows()` via `iced::clipboard::write`. If you ever want real selection, the trade-off is selection-loss-during-live-updates or a complex diff-and-append on `Content`.
 

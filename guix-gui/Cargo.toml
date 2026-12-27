@@ -14,14 +14,6 @@ license = "GPL-3.0-only"
 name = "guix-gui"
 path = "src/main.rs"
 
-[features]
-default = []
-# When set, the GUI installs/removes into a temp profile rather than the
-# user's default. Used for smoke-testing the live-progress overlay without
-# mutating the host's actual `$GUIX_PROFILE`. Mirrors the
-# `install_hello_into_temp_profile` pattern in `libguix/tests/live.rs`.
-dev-temp-profile = []
-
 [dependencies]
 libguix = { path = "../libguix" }
 iced = { version = "0.14", features = ["tokio", "svg", "image"] }
@@ -37,9 +29,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # updating row the way a real terminal would, instead of flooding the log
 # with one line per percentage tick.
 vt100 = "0.16"
-# Insertion-order map for the structured progress summary — preserves
-# event order so the overlay can render most-recent-first by reversing.
-indexmap = "2"
 # App metadata (icons + screenshots) fetched from Flathub / Debian.
 # Opt-in via settings — `rustls-tls` avoids a system OpenSSL dep so the
 # Guix build closure stays small.

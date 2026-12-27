@@ -2,10 +2,9 @@
 //! apply structured ops via the REPL actor + `channel_ops.scm` helper.
 //!
 //! Writes go through `(guix read-print) pretty-print-with-comments` —
-//! no pure-Rust serializer. See TODO.md "Phase 1 — libguix: channels
-//! module" for the design rationale.
+//! no pure-Rust serializer.
 //!
-//! Phase 1b complete: read, `is_writable`, `validate`, `AddChannel`,
+//! Covers read, `is_writable`, `validate`, `AddChannel`,
 //! `RemoveChannelByName`, and atomic `.bak`-then-rename writes via
 //! `write_atomic`.
 
@@ -367,7 +366,7 @@ impl ChannelsFile {
 }
 
 /// The narrow op vocabulary the Scheme dispatcher pattern-matches on.
-/// See `channel_ops.scm` and TODO.md "Wire protocol".
+/// See `channel_ops.scm`.
 #[derive(Debug, Clone)]
 pub enum ChannelOp {
     AddChannel(Channel),
@@ -566,7 +565,7 @@ fn scheme_symbol(name: &str) -> &str {
 }
 
 /// Interprets the helper's `(ok …)` / `(error <sym> <msg> <line> <col>)`
-/// response shape. See `channel_ops.scm` and TODO.md "Wire protocol".
+/// response shape. See `channel_ops.scm`.
 fn interpret_response(v: &lexpr::Value) -> Result<String, ChannelsError> {
     let mut it = v.list_iter().ok_or_else(|| ChannelsError::ParseError {
         message: format!("response is not a list: {v:?}"),

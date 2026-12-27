@@ -104,22 +104,12 @@ pub struct DiscoveredPackage {
 #[derive(Debug)]
 pub enum DiscoveryError {
     Http(reqwest::Error),
-    Parse(String),
-    /// A package hit's `channel` field references a channel that either
-    /// isn't indexed or lacks an introduction. We never let such hits
-    /// through, but the variant exists so callers can surface a
-    /// meaningful message in the rare case it bubbles up directly.
-    NoIntroductionForChannel(String),
 }
 
 impl std::fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DiscoveryError::Http(e) => write!(f, "HTTP error: {e}"),
-            DiscoveryError::Parse(s) => write!(f, "parse error: {s}"),
-            DiscoveryError::NoIntroductionForChannel(name) => {
-                write!(f, "no introduction for channel: {name}")
-            }
         }
     }
 }
@@ -128,7 +118,6 @@ impl std::error::Error for DiscoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             DiscoveryError::Http(e) => Some(e),
-            _ => None,
         }
     }
 }
@@ -185,17 +174,10 @@ impl Discovery {
         })
     }
 
-    /// Drops the cached channel set so the next `channels()` call hits
-    /// the network. The TTL handles long-running sessions on its own.
-    pub async fn invalidate(&self) {
-        *self.cache.write().await = None;
-    }
-
     /// Returns every channel from the API that carries a valid
     /// introduction (commit + fingerprint) in its `subscriptionSnippet`.
     /// Unintroduced entries are dropped at the client — the UI must
-    /// never see them. Cached for [`CACHE_TTL`]; call [`invalidate`] to
-    /// force a refetch sooner.
+    /// never see them. Cached for [`CACHE_TTL`].
     pub async fn channels(&self) -> Result<Vec<DiscoveredChannel>, DiscoveryError> {
         if let Some(cache) = self.cache.read().await.as_ref() {
             if cache.is_fresh() {
@@ -231,9 +213,7 @@ impl Discovery {
         page: u32,
         limit: u32,
     ) -> Result<Vec<DiscoveredPackage>, DiscoveryError> {
-        // Snapshot the introduced-channel set up front — a concurrent
-        // TTL expiry or `invalidate()` between populate and read could
-        // otherwise leave us holding `None`.
+        // Fills the cache when it is empty or stale.
         let _ = self.channels().await?;
         let introduced_names: HashSet<String> = self
             .cache

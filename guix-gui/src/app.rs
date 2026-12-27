@@ -1915,7 +1915,7 @@ impl App {
     /// Copies the cached `.bak` over the active file, then re-reads. The
     /// `.bak` is intentionally left in place — keeping the
     /// previous-previous version means a second "Restore" press won't
-    /// silently no-op. See TODO.md "channels UX polish".
+    /// silently no-op.
     fn spawn_channels_restore(&mut self) -> Task<Message> {
         let Some(file) = self.channels.file.clone() else {
             self.channels.error = Some(crate::t!("channels-no-file-loaded"));

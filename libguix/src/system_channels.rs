@@ -2,8 +2,7 @@
 //! no user `channels.scm` exists. Priority: `/etc/guix/channels.scm`
 //! (branch-only, what pull actually uses) -> `/run/current-system/channels.scm`
 //! (system provenance, commit-pinned -> commits stripped) -> `%default-channels`
-//! (foreign distro / upstream Guix). See brain plan
-//! 2026-07-03-channels-system-baseline.
+//! (foreign distro / upstream Guix).
 
 use std::path::Path;
 
