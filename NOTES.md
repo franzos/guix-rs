@@ -189,6 +189,10 @@ Unmapped events from the REPL fd-3 stream land as `[repl-op] (raw-sexp)` Line ev
 
 `kill_on_drop(true)` is `SIGKILL` only. SIGKILL-ing a reconfigure mid-`grub-install` is not acceptable. `process::graceful_kill` sends SIGTERM, waits ≤ 5 s, then escalates to SIGKILL. `kill_on_drop` stays on as a panic-safety backstop, but the explicit path is what we want.
 
+Every operation except the pkexec ones calls `setsid` before exec, and the signals go to its process group. `guix shell -- cmd` and `guix pull` fork, and signalling only the parent leaves the rest running with the output pipes open. Because of the separate session, Ctrl-C in a terminal doesn't reach the child: a CLI has to call `cancel()` or drop the `Operation` itself. pkexec operations stay in the caller's session and only their pid is signalled.
+
+`cancel()` returns once the process is reaped. It doesn't wait for the event stream, which blocks while nobody reads it.
+
 ## iced 0.14 gotchas
 
 - **Tasks with cancellation.** Use `Task::abortable()` + `Handle::abort_on_drop()` for "cancel previous on new input" — store the handle in state; reassigning drops the old one and cancels it. Search uses seq numbers + `interrupt()` instead, mostly for historical reasons; both patterns work.

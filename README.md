@@ -95,6 +95,8 @@ while let Some(batch) = op.events_mut().next().await {
 op.await_completion().await?;
 ```
 
+Except under `pkexec`, an operation runs in its own session, so Ctrl-C in a terminal doesn't reach it. A CLI built on libguix has to call `cancel()` or drop the `Operation` itself. `cancel().await` returns once the process is gone; a drop only takes effect while the Tokio runtime keeps running.
+
 See `libguix/README.md` and `libguix/src/lib.rs` for the full surface.
 
 ## Polkit

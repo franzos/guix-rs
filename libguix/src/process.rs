@@ -1,5 +1,5 @@
-//! `SIGTERM` → 5s → `SIGKILL`. `try_wait()` before every `kill()` mitigates
-//! PID-reuse; the SIGKILL escalation uses tokio's reaper.
+//! `SIGTERM` → 5s → `SIGKILL`. The child is unreaped until `wait()` returns,
+//! so its pid can't be reused before the last signal.
 
 use std::time::Duration;
 
@@ -17,12 +17,6 @@ pub(crate) const KILL_GRACE: Duration = Duration::from_secs(5);
 /// workers that hold the event pipe open; killing only the leader leaves
 /// them alive and the reader never sees EOF.
 pub(crate) async fn graceful_kill(child: &mut Child, kill_group: bool) -> Option<i32> {
-    match child.try_wait() {
-        Ok(Some(status)) => return Some(status_to_code(status)),
-        Ok(None) => {}
-        Err(_) => return None,
-    }
-
     let Some(pid) = child.id() else {
         return child.wait().await.ok().map(status_to_code);
     };
@@ -31,7 +25,7 @@ pub(crate) async fn graceful_kill(child: &mut Child, kill_group: bool) -> Option
     };
     let pid = Pid::from_raw(pid_i32);
 
-    // ESRCH is fine — child may have exited between try_wait and kill.
+    // Also when the child has exited: its group may still have members.
     signal(pid, Signal::SIGTERM, kill_group);
 
     match timeout(KILL_GRACE, child.wait()).await {
@@ -42,6 +36,14 @@ pub(crate) async fn graceful_kill(child: &mut Child, kill_group: bool) -> Option
             let _ = child.start_kill();
             child.wait().await.ok().map(status_to_code)
         }
+    }
+}
+
+/// `SIGTERM` for what is left of a group whose leader is already reaped.
+/// Any remaining member keeps the group id reserved.
+pub(crate) fn terminate_group(leader: u32) {
+    if let Ok(pid) = i32::try_from(leader) {
+        signal(Pid::from_raw(pid), Signal::SIGTERM, true);
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -45,9 +45,7 @@ pub(crate) fn spawn_repl_op(
     let write_fd_raw = write_owned.as_raw_fd();
     unsafe {
         cmd.as_std_mut().pre_exec(move || {
-            if libc::dup2(write_fd_raw, 3) == -1 {
-                return Err(io::Error::last_os_error());
-            }
+            install_event_fd(write_fd_raw)?;
             // New session/process group so cancel can signal the whole
             // tree — `guix pull` forks git/substitute workers that hold
             // the fd-3 event pipe open until they die.
@@ -214,18 +212,19 @@ pub(crate) fn status_payload(module: &str, call: &str) -> String {
     )
 }
 
-/// Read end keeps `FD_CLOEXEC`; write end clears it so the dup2-target survives exec.
+/// Close-on-exec, or a child forked at the same time holds the write end open.
 fn make_pipe() -> Result<(OwnedFd, OwnedFd), GuixError> {
-    use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
-    let (read_owned, write_owned) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
-        .map_err(|e| GuixError::Spawn(io::Error::from_raw_os_error(e as i32)))?;
-    let cur = fcntl(&write_owned, FcntlArg::F_GETFD)
-        .map_err(|e| GuixError::Spawn(io::Error::from_raw_os_error(e as i32)))?;
-    let mut flags = FdFlag::from_bits_truncate(cur);
-    flags.remove(FdFlag::FD_CLOEXEC);
-    fcntl(&write_owned, FcntlArg::F_SETFD(flags))
-        .map_err(|e| GuixError::Spawn(io::Error::from_raw_os_error(e as i32)))?;
-    Ok((read_owned, write_owned))
+    nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+        .map_err(|e| GuixError::Spawn(io::Error::from_raw_os_error(e as i32)))
+}
+
+/// Runs between fork and exec: async-signal-safe calls only.
+fn install_event_fd(fd: RawFd) -> io::Result<()> {
+    // `dup2` leaves close-on-exec set when the pipe already is fd 3.
+    if unsafe { libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 } {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn spawn_event_reader(
@@ -390,7 +389,46 @@ fn fallthrough(line: &str) -> ProgressEvent {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+
     use super::*;
+
+    #[test]
+    fn event_pipe_ends_are_cloexec() {
+        let (read, write) = make_pipe().expect("pipe");
+        for (name, fd) in [("read", &read), ("write", &write)] {
+            let flags = fcntl(fd, FcntlArg::F_GETFD).expect("F_GETFD");
+            assert_eq!(flags, FdFlag::FD_CLOEXEC.bits(), "{name} end");
+        }
+    }
+
+    #[test]
+    fn pipe_already_on_fd_3_survives_exec() {
+        let (read, write) = make_pipe().expect("pipe");
+        let flags = fcntl(&write, FcntlArg::F_GETFD).expect("F_GETFD");
+        let fd = write.as_raw_fd();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("echo ok >&3");
+        unsafe {
+            cmd.pre_exec(move || {
+                // Moved in the child: fd 3 of the test process belongs to something else.
+                if libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, flags) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                install_event_fd(3)
+            });
+        }
+        let status = cmd.status().expect("spawn sh");
+        drop(write);
+        let mut out = String::new();
+        std::fs::File::from(read)
+            .read_to_string(&mut out)
+            .expect("read");
+        assert!(status.success(), "{status}");
+        assert_eq!(out, "ok\n");
+    }
 
     #[test]
     fn parses_build_started() {

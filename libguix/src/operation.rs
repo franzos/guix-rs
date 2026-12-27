@@ -6,6 +6,7 @@
 //! Final event of every stream is [`ProgressEvent::ExitSummary`].
 
 use std::collections::BTreeSet;
+use std::io;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::error::{GuixError, PolkitFailure};
 use crate::parsers::lines::Splitter;
 use crate::parsers::progress::{is_channel_shadow_line, parse_line};
-use crate::process::graceful_kill;
+use crate::process::{graceful_kill, terminate_group};
 use crate::types::{KnownBug, ProgressEvent, ProgressStream};
 
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(50);
@@ -125,13 +126,18 @@ fn classify_pkexec_code(code: i32) -> Option<PolkitFailure> {
 
 /// `cancel()` cannot stop pkexec-launched children — they run as root and
 /// signals from a non-root caller `EPERM`. See NOTES.md.
+///
+/// Every other operation runs in its own session and is signalled as a group,
+/// including the processes it started. Ctrl-C in a terminal doesn't reach it:
+/// a CLI has to call [`CancelHandle::cancel`] or drop the [`Operation`] itself.
+/// A drop only takes effect while the Tokio runtime keeps running.
 pub struct CancelHandle {
     inner: Arc<StdMutex<Option<CancelInner>>>,
 }
 
 struct CancelInner {
     cancel_tx: oneshot::Sender<()>,
-    driver: JoinHandle<()>,
+    reaped_rx: oneshot::Receiver<()>,
 }
 
 /// `std::sync::Mutex` is fine — only held across `Option::take` in `Drop`,
@@ -156,7 +162,6 @@ impl Drop for DropGuard {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(c) = guard.take() {
                 let _ = c.cancel_tx.send(());
-                drop(c.driver);
             }
         }
     }
@@ -187,8 +192,10 @@ impl StderrRing {
 }
 
 impl CancelHandle {
-    /// Send SIGTERM (then SIGKILL after 5s if needed). Returns `Cancelled`
-    /// if already gone. pkexec caveat: see type-level docs.
+    /// Send SIGTERM (then SIGKILL after 5s if needed) and wait until the
+    /// process is reaped, whether or not the events are read. Returns
+    /// `Cancelled` if already cancelled. For pkexec operations this waits
+    /// until the root process ends by itself.
     pub async fn cancel(self) -> Result<(), GuixError> {
         let inner = {
             let mut guard = self.inner.lock().expect("cancel inner poisoned");
@@ -198,7 +205,7 @@ impl CancelHandle {
             return Err(GuixError::Cancelled);
         };
         let _ = c.cancel_tx.send(());
-        let _ = c.driver.await;
+        let _ = c.reaped_rx.await;
         Ok(())
     }
 }
@@ -220,12 +227,16 @@ pub(crate) fn assemble_operation(
     let coalescer = spawn_coalescer(event_rx, batch_tx.clone());
 
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let (reaped_tx, reaped_rx) = oneshot::channel::<()>();
 
-    let driver = tokio::spawn(async move {
-        drive(child, started, cancel_rx, coalescer, batch_tx, kill_group).await;
-    });
+    tokio::spawn(drive(
+        child, started, cancel_rx, reaped_tx, coalescer, batch_tx, kill_group,
+    ));
 
-    let inner = Arc::new(StdMutex::new(Some(CancelInner { cancel_tx, driver })));
+    let inner = Arc::new(StdMutex::new(Some(CancelInner {
+        cancel_tx,
+        reaped_rx,
+    })));
 
     let cancel = CancelHandle {
         inner: inner.clone(),
@@ -257,6 +268,19 @@ pub(crate) fn spawn_operation_with(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // pkexec stays in our session: without an agent it asks for the password on the terminal.
+    let own_session = matches!(classifier, ExitClassifier::Standard);
+    if own_session {
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
 
     let started = Instant::now();
     let mut child: Child = cmd.spawn().map_err(GuixError::Spawn)?;
@@ -292,8 +316,6 @@ pub(crate) fn spawn_operation_with(
     );
     drop(parse_tx);
 
-    // Standard `guix` child is not a group leader; signal the pid only.
-    let kill_group = false;
     Ok(assemble_operation(
         child,
         parse_rx,
@@ -301,7 +323,7 @@ pub(crate) fn spawn_operation_with(
         known_bugs,
         classifier,
         started,
-        kill_group,
+        own_session,
     ))
 }
 
@@ -312,12 +334,25 @@ async fn drive(
     mut child: Child,
     started: Instant,
     mut cancel_rx: oneshot::Receiver<()>,
-    coalescer: JoinHandle<()>,
+    reaped_tx: oneshot::Sender<()>,
+    mut coalescer: JoinHandle<()>,
     batch_tx: mpsc::Sender<Vec<ProgressEvent>>,
     kill_group: bool,
 ) {
+    let group = child.id().filter(|_| kill_group);
+    let mut drained = false;
     let exit_code: i32 = tokio::select! {
         wait = child.wait() => {
+            // A process the child left behind can still hold the pipes open.
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    if let Some(leader) = group {
+                        terminate_group(leader);
+                    }
+                }
+                _ = &mut coalescer => drained = true,
+            }
             match wait {
                 Ok(status) => status_to_code(status),
                 Err(_) => -1,
@@ -328,7 +363,12 @@ async fn drive(
         }
     };
 
-    let _ = coalescer.await;
+    // Before the coalescer, which blocks while nobody reads the events.
+    let _ = reaped_tx.send(());
+
+    if !drained {
+        let _ = coalescer.await;
+    }
 
     let elapsed = started.elapsed().as_secs_f64();
     let summary = ProgressEvent::ExitSummary {

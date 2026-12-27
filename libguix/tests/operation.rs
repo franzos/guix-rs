@@ -1,10 +1,13 @@
 //! Operation plumbing tests — driven via `__test_support::operation_from_command`.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use libguix::__test_support::operation_from_command;
+use libguix::__test_support::{
+    guix_with_binary, operation_from_command, pkexec_operation_from_command, repl_operation,
+};
 use libguix::{Operation, ProgressEvent, ProgressStream};
 use tokio::process::Command;
 
@@ -121,18 +124,14 @@ async fn coalescer_batches_within_window() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_operation_cancels_subprocess_quickly() {
-    let op = operation_from_command(sh("sleep 10; exit 0")).expect("spawn");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let t0 = Instant::now();
+    let mut op = operation_from_command(sh("sleep 10; exit 0")).expect("spawn");
+    let mut events = std::mem::replace(op.events_mut(), Box::pin(futures_util::stream::empty()));
     drop(op);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let elapsed = t0.elapsed();
-
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "drop took {elapsed:?}; expected SIGTERM to reap sleep within ~500ms"
-    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while events.next().await.is_some() {}
+    })
+    .await
+    .expect("drop did not end the operation");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,16 +236,13 @@ async fn fast_exit_then_drop_is_safe() {
 /// cancel path.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_flushes_pending_window_before_exit_summary() {
-    // Emit 5 events fast, then sit on a long sleep so we can cancel.
-    let mut op = operation_from_command(sh("for i in 1 2 3 4 5; do echo line$i; done; sleep 10"))
-        .expect("spawn");
+    // `env printf` writes all five lines at once; bash's builtin writes line by line.
+    let mut op = operation_from_command(sh(
+        "env printf 'line1\\nline2\\nline3\\nline4\\nline5\\n'; sleep 10",
+    ))
+    .expect("spawn");
 
-    // Wait for the first flushed batch, then cancel while the child sits
-    // on the sleep. We accumulate the first batch and everything after it:
-    // how the coalescer splits the five lines across batches is timing-
-    // dependent (on a loaded runner they can all land in the first batch),
-    // so the assertion must span every batch, not just the ones after the
-    // first — that split-dependence is what used to make this test flake.
+    // The first batch may already hold some of the other lines, so it counts too.
     let first = op.events_mut().next().await.expect("first batch");
 
     // Cancel — this triggers SIGTERM through the driver. The driver waits
@@ -326,6 +322,7 @@ async fn stdout_closed_before_exit_does_not_hang() {
 async fn take_cancel_then_drop_operation_is_safe() {
     let mut op = operation_from_command(sh("sleep 5; exit 0")).expect("spawn");
     let cancel = op.take_cancel().expect("cancel present");
+    let mut events = std::mem::replace(op.events_mut(), Box::pin(futures_util::stream::empty()));
     drop(op);
     // After the guard's drop fires the cancel signal, the explicit cancel
     // call observes the `None` in the shared inner and returns Cancelled.
@@ -334,4 +331,113 @@ async fn take_cancel_then_drop_operation_is_safe() {
         matches!(res, Err(libguix::GuixError::Cancelled)),
         "expected Cancelled after drop fired the signal, got {res:?}",
     );
+    // The child outlives the test if the runtime stops before the signal is sent.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events.next().await.is_some() {}
+    })
+    .await
+    .expect("drop did not end the operation");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_the_whole_group() {
+    let mut op = operation_from_command(sh("sleep 30 & echo started; wait")).expect("spawn");
+    op.events_mut().next().await.expect("started");
+
+    let cancel = op.take_cancel().expect("cancel present");
+    tokio::time::timeout(Duration::from_secs(10), cancel.cancel())
+        .await
+        .expect("cancel hangs")
+        .expect("cancel");
+
+    // `sleep` holds stdout, so the stream ends only once it is dead.
+    let events = tokio::time::timeout(Duration::from_secs(10), collect_all(op))
+        .await
+        .expect("the background sleep survived the cancel");
+    assert!(
+        matches!(events.last(), Some(ProgressEvent::ExitSummary { .. })),
+        "expected ExitSummary last, got {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_reaches_the_group_after_its_leader_exited() {
+    let mut op = operation_from_command(sh("sleep 30 & echo $$")).expect("spawn");
+    let first = op.events_mut().next().await.expect("pid");
+    let Some(ProgressEvent::Line { text: pid, .. }) = first.first() else {
+        panic!("expected a line, got {first:?}");
+    };
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    while proc_dir.exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let cancel = op.take_cancel().expect("cancel present");
+    cancel.cancel().await.expect("cancel");
+    tokio::time::timeout(Duration::from_secs(10), collect_all(op))
+        .await
+        .expect("the background sleep survived the cancel");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_returns_when_nobody_reads() {
+    let mut op = operation_from_command(sh("exec yes")).expect("spawn");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let cancel = op.take_cancel().expect("cancel present");
+    tokio::time::timeout(Duration::from_secs(10), cancel.cancel())
+        .await
+        .expect("cancel hangs while the events are unread")
+        .expect("cancel");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_non_pkexec_operations_get_their_own_session() {
+    async fn pid_and_session(op: Operation) -> (String, String) {
+        let events = collect_all(op).await;
+        let Some(ProgressEvent::Line { text, .. }) = events.first() else {
+            panic!("expected a line, got {events:?}");
+        };
+        let (pid, session) = text.split_once(' ').expect("pid and session");
+        (pid.to_owned(), session.to_owned())
+    }
+    let script =
+        "read -r pid comm state ppid pgrp session rest < /proc/$$/stat; echo \"$pid $session\"";
+
+    let (_, session) =
+        pid_and_session(pkexec_operation_from_command(sh(script)).expect("spawn")).await;
+    let ours = nix::unistd::getsid(None).expect("getsid").to_string();
+    assert_eq!(session, ours, "pkexec operation left our session");
+
+    let (pid, session) = pid_and_session(operation_from_command(sh(script)).expect("spawn")).await;
+    assert_eq!(session, pid, "operation has no session of its own");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_children_do_not_hold_the_event_pipe() {
+    // `true` ignores its arguments, so the operations end at once.
+    let guix = guix_with_binary(PathBuf::from("true"));
+    for round in 0..50 {
+        let start = || {
+            let guix = guix.clone();
+            tokio::spawn(async move {
+                let op = repl_operation(&guix, "(guix)", "#t").expect("spawn");
+                op.await_completion().await
+            })
+        };
+        let (a, b) = (start(), start());
+        let mut unrelated = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            a.await.expect("join").expect("first operation");
+            b.await.expect("join").expect("second operation");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the unrelated sleep holds an event pipe"));
+        unrelated.kill().await.expect("kill sleep");
+    }
 }
