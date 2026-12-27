@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::error::GuixError;
+use crate::repl::scheme_string;
 use crate::types::InstalledPackage;
 use crate::Guix;
 
@@ -202,20 +203,6 @@ fn bucket_entries(entries: Vec<InstalledEntry>) -> HashMap<String, Vec<Installed
         });
     }
     buckets
-}
-
-fn scheme_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

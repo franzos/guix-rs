@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::GuixError;
 use crate::parsers::sexp::{parse_channels_list, ChannelsList};
-use crate::repl::Repl;
+use crate::repl::{scheme_string, Repl};
 use crate::types::Channel;
 
 /// The error surface for channels ops — distinct from `GuixError` so the
@@ -215,7 +215,7 @@ impl ChannelsFile {
     /// when available. **Doesn't execute** the channels form — we only
     /// need to know whether Guile can read it.
     pub async fn validate(repl: &Repl, source: &str) -> Result<(), ChannelsError> {
-        let escaped = scheme_quote_string(source);
+        let escaped = scheme_string(source);
         let form = format!(
             "(catch #t \
               (lambda () \
@@ -242,7 +242,7 @@ impl ChannelsFile {
         self.preflight(&op)?;
 
         let op_sexp = op.to_scheme_sexp();
-        let source_lit = scheme_quote_string(&self.raw);
+        let source_lit = scheme_string(&self.raw);
         let form = format!("(libguix-rs:apply-channel-op {source_lit} '{op_sexp})");
 
         let v = repl.eval_persistent(&form).await?;
@@ -396,19 +396,19 @@ impl ChannelOp {
 fn channel_to_sexp(ch: &Channel) -> String {
     let mut s = String::from("(channel");
     let _ = write!(s, " (name '{})", scheme_symbol(&ch.name));
-    let _ = write!(s, " (url {})", scheme_quote_string(&ch.url));
+    let _ = write!(s, " (url {})", scheme_string(&ch.url));
     if let Some(b) = &ch.branch {
-        let _ = write!(s, " (branch {})", scheme_quote_string(b));
+        let _ = write!(s, " (branch {})", scheme_string(b));
     }
     if let Some(c) = &ch.commit {
-        let _ = write!(s, " (commit {})", scheme_quote_string(c));
+        let _ = write!(s, " (commit {})", scheme_string(c));
     }
     if let (Some(ic), Some(fpr)) = (&ch.introduction_commit, &ch.introduction_fingerprint) {
         let _ = write!(
             s,
             " (introduction (make-channel-introduction {} (openpgp-fingerprint {})))",
-            scheme_quote_string(ic),
-            scheme_quote_string(fpr),
+            scheme_string(ic),
+            scheme_string(fpr),
         );
     }
     s.push(')');
@@ -565,21 +565,6 @@ fn scheme_symbol(name: &str) -> &str {
     name
 }
 
-/// Scheme string literal — escapes `\` and `"`.
-fn scheme_quote_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Interprets the helper's `(ok …)` / `(error <sym> <msg> <line> <col>)`
 /// response shape. See `channel_ops.scm` and TODO.md "Wire protocol".
 fn interpret_response(v: &lexpr::Value) -> Result<String, ChannelsError> {
@@ -723,11 +708,6 @@ mod tests {
         let cf = ChannelsFile::seed(None).expect("seed");
         assert!(cf.path.ends_with(".config/guix/channels.scm"));
         assert_eq!(cf.list.channels(), []);
-    }
-
-    #[test]
-    fn quote_string_escapes_backslash_and_quote() {
-        assert_eq!(scheme_quote_string("a\\b\"c"), r#""a\\b\"c""#);
     }
 
     #[test]

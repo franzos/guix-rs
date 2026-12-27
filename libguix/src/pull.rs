@@ -22,7 +22,8 @@ impl PullOps {
     /// `guix pull` via a `guix repl -t machine` subprocess; structured
     /// fd-3 events instead of stderr scraping. See `crate::repl::op`.
     pub fn user(&self) -> Result<Operation, GuixError> {
-        repl::op::spawn_repl_op(self.guix.binary_path(), repl::op::PULL_SCHEME)
+        let payload = repl::op::status_payload("(guix scripts pull)", "(guix-pull)");
+        repl::op::spawn_repl_op(self.guix.binary_path(), &payload)
     }
 
     /// `guix pull` for the root catalog. Under [`Privilege::Pkexec`]

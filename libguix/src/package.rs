@@ -5,6 +5,7 @@ use crate::error::GuixError;
 use crate::operation::{spawn_operation, Operation};
 use crate::parsers::recutils::{parse, parse_outputs, split_ws, Record};
 use crate::parsers::tsv;
+use crate::repl::scheme_string;
 use crate::sandbox::{SandboxInfo, SandboxVariant};
 use crate::types::{Generation, InstalledPackage, PackageDetail, PackageSummary};
 use crate::Guix;
@@ -108,7 +109,7 @@ impl PackageOps {
         let limit = limit.max(1);
         let repl = self.guix.repl().await?;
 
-        let escaped = scheme_str_escape(query);
+        let escaped = scheme_string(query);
         // Result shape: `(truncated? . records)`. `call/cc` bails out of
         // fold-packages once we have `limit` matches.
         let form = format!(
@@ -290,20 +291,6 @@ fn read_sandbox_info(entry: &InstalledPackage) -> Option<SandboxInfo> {
         .join("share/sandbox")
         .join(format!("{base}.scm"));
     SandboxInfo::from_file_text(&std::fs::read_to_string(file).ok()?)
-}
-
-fn scheme_str_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn value_to_string(v: lexpr::Value) -> String {
@@ -603,12 +590,5 @@ mod tests {
     #[test]
     fn default_search_limit_is_reasonable() {
         assert_eq!(DEFAULT_SEARCH_LIMIT, 200);
-    }
-
-    #[test]
-    fn scheme_str_escape_basic() {
-        assert_eq!(scheme_str_escape("hello"), "\"hello\"");
-        assert_eq!(scheme_str_escape("a\"b"), "\"a\\\"b\"");
-        assert_eq!(scheme_str_escape("a\\b"), "\"a\\\\b\"");
     }
 }

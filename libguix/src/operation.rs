@@ -196,9 +196,7 @@ pub(crate) fn spawn_operation(cmd: Command) -> Result<Operation, GuixError> {
     spawn_operation_with(cmd, ExitClassifier::Standard)
 }
 
-/// REPL-native ops feed structured events through `event_rx` instead of
-/// parsing stderr; the rest of the pipeline matches `spawn_operation_with`.
-pub(crate) fn assemble_operation_from_event_rx(
+pub(crate) fn assemble_operation(
     child: Child,
     event_rx: mpsc::Receiver<ProgressEvent>,
     stderr_ring: Arc<StdMutex<StderrRing>>,
@@ -261,9 +259,8 @@ pub(crate) fn spawn_operation_with(
         .ok_or_else(|| GuixError::Spawn(std::io::Error::other("no stderr pipe")))?;
 
     let (parse_tx, parse_rx) = mpsc::channel::<ProgressEvent>(1024);
-    let (batch_tx, batch_rx) = mpsc::channel::<Vec<ProgressEvent>>(32);
 
-    let stderr_ring = Arc::new(StdMutex::new(StderrRing::new()));
+    let stderr_ring = new_stderr_ring();
     let known_bugs: Arc<StdMutex<BTreeSet<KnownBug>>> = Arc::new(StdMutex::new(BTreeSet::new()));
 
     spawn_reader(
@@ -282,34 +279,17 @@ pub(crate) fn spawn_operation_with(
     );
     drop(parse_tx);
 
-    let coalescer = spawn_coalescer(parse_rx, batch_tx.clone());
-
-    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-
-    let driver = tokio::spawn(async move {
-        // Standard `guix` child is not a group leader; signal the pid only.
-        drive(child, started, cancel_rx, coalescer, batch_tx, false).await;
-    });
-
-    let inner = Arc::new(StdMutex::new(Some(CancelInner { cancel_tx, driver })));
-
-    let cancel = CancelHandle {
-        inner: inner.clone(),
-    };
-    let guard = DropGuard {
-        inner: inner.clone(),
+    // Standard `guix` child is not a group leader; signal the pid only.
+    let kill_group = false;
+    Ok(assemble_operation(
+        child,
+        parse_rx,
         stderr_ring,
-    };
-
-    let events: EventStream = Box::pin(tokio_stream::wrappers::ReceiverStream::new(batch_rx));
-
-    Ok(Operation {
-        events,
-        cancel: Some(cancel),
-        guard,
-        classifier,
         known_bugs,
-    })
+        classifier,
+        started,
+        kill_group,
+    ))
 }
 
 /// EOF chain: `child.wait()` → reader EOF → drops last `parse_tx` →

@@ -16,8 +16,9 @@ use tokio::sync::mpsc;
 
 use crate::error::GuixError;
 use crate::operation::{
-    assemble_operation_from_event_rx, new_stderr_ring, ExitClassifier, Operation, StderrRing,
+    assemble_operation, new_stderr_ring, ExitClassifier, Operation, StderrRing,
 };
+use crate::repl::scheme_string;
 use crate::types::{KnownBug, ProgressEvent, ProgressStream};
 
 pub(crate) fn spawn_repl_op(binary: &Path, scheme_payload: &str) -> Result<Operation, GuixError> {
@@ -98,7 +99,7 @@ pub(crate) fn spawn_repl_op(binary: &Path, scheme_payload: &str) -> Result<Opera
 
     drop(event_tx);
 
-    Ok(assemble_operation_from_event_rx(
+    Ok(assemble_operation(
         child,
         event_rx,
         stderr_ring,
@@ -108,34 +109,6 @@ pub(crate) fn spawn_repl_op(binary: &Path, scheme_payload: &str) -> Result<Opera
         true,
     ))
 }
-
-pub(crate) const PULL_SCHEME: &str = r#"
-(begin
-  (use-modules (guix status)
-               (guix scripts pull)
-               (ice-9 ports))
-  (let ((event-port (fdopen 3 "w")))
-    (setvbuf event-port 'line)
-    (module-set! (resolve-module '(guix status))
-                 'call-with-status-verbosity
-                 (lambda (level thunk) (thunk)))
-    (with-exception-handler
-      (lambda (exn)
-        (write (list 'error (object->string exn)) event-port)
-        (newline event-port)
-        (force-output event-port))
-      (lambda ()
-        (with-status-report
-          (lambda (event _old _new)
-            (write event event-port)
-            (newline event-port)
-            (force-output event-port))
-          (guix-pull))
-        (write '(done 0) event-port)
-        (newline event-port)
-        (force-output event-port))
-      #:unwind? #t)))
-"#;
 
 /// Reject newlines/null bytes — would smuggle a second form past the REPL parser.
 pub(crate) fn validate_arg(arg: &str) -> Result<(), GuixError> {
@@ -172,14 +145,22 @@ pub(crate) fn build_package_payload(
         .into_iter()
         .flat_map(|p| ["-p", p])
         .chain(argv.iter().copied())
-        .map(scheme_string_literal)
+        .map(scheme_string)
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(format!(
+    Ok(status_payload(
+        "(guix scripts package)",
+        &format!("((@ (guix scripts package) guix-package) {argv_scheme})"),
+    ))
+}
+
+/// Runs `call` with `module` imported, writing `(guix status)` events to fd 3.
+pub(crate) fn status_payload(module: &str, call: &str) -> String {
+    format!(
         r#"
 (begin
   (use-modules (guix status)
-               (guix scripts package)
+               {module}
                (ice-9 ports))
   (let ((event-port (fdopen 3 "w")))
     (setvbuf event-port 'line)
@@ -197,28 +178,13 @@ pub(crate) fn build_package_payload(
             (write event event-port)
             (newline event-port)
             (force-output event-port))
-          ((@ (guix scripts package) guix-package) {argv}))
+          {call})
         (write '(done 0) event-port)
         (newline event-port)
         (force-output event-port))
       #:unwind? #t)))
-"#,
-        argv = argv_scheme,
-    ))
-}
-
-fn scheme_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+"#
+    )
 }
 
 /// Read end keeps `FD_CLOEXEC`; write end clears it so the dup2-target survives exec.
@@ -572,13 +538,6 @@ mod tests {
         assert!(validate_arg("gcc-toolchain@13").is_ok());
         assert!(validate_arg("a\"b").is_ok());
         assert!(validate_arg("a\\b").is_ok());
-    }
-
-    #[test]
-    fn scheme_string_literal_escapes() {
-        assert_eq!(scheme_string_literal("hello"), "\"hello\"");
-        assert_eq!(scheme_string_literal("a\"b"), "\"a\\\"b\"");
-        assert_eq!(scheme_string_literal("a\\b"), "\"a\\\\b\"");
     }
 
     #[test]
