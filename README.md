@@ -66,7 +66,7 @@ guix shell rust rust:cargo gcc-toolchain -- sh -c "CC=gcc cargo build --release 
 
 ```toml
 [dependencies]
-libguix = "0.1"
+libguix = "0.2"
 ```
 
 ```rust

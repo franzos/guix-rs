@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- "Update everything" lists the config and load paths that run as root
+- Password prompt names the command that runs as root
+- Search results show versions; install uses the one you picked
+- Sandboxed apps: SSH agent and working folder access are listed
+
+### Changed
+- libguix: public types are non-exhaustive, `delete_unused_after` is now `delete_generations_older_than`
+- libguix: operations run in their own session, Ctrl-C no longer reaches them
+- libguix: the `blocking` feature and `Discovered` are gone
+
+### Fixed
+- Failed pulls and installs no longer count as successful
+- Search survives a slow first start and ignores upper/lower case
+- Channel edits keep outside changes, pins and introductions
+- First channel can be added on a fresh account
+- "Pull, then install" installs the package
+- Cancelling stops everything the operation started
+- Debian screenshots show up
+- Package names starting with `-` are refused
+- No false warning about a missing polkit agent
+
 ## [0.1.21] - 2026-11-23
 
 ### Fixed
