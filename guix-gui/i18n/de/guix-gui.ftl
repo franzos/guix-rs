@@ -196,6 +196,8 @@ about-built-with-detail = Die Lizenzen der einzelnen Crates sind in deren jeweil
 progress-last = Zuletzt: { $line }
 progress-running = Läuft ({ $count }):
 progress-counts = { $built }/{ $started } gebaut, { $dl_done }/{ $dl_started } heruntergeladen ({ $mb } MB)
+progress-counts-started = { $started } Builds gestartet
+progress-started-builds = Gestartete Builds ({ $count }):
 progress-build-line = { "  - " }{ $name } [building]
 progress-build-item = { "  - " }{ $status ->
     [done] { $name } [done]

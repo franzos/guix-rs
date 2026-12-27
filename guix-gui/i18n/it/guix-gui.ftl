@@ -195,6 +195,8 @@ about-built-with-detail = Le licenze dei singoli crate sono elencate nei rispett
 progress-last = Ultimo: { $line }
 progress-running = In esecuzione ({ $count }):
 progress-counts = { $built }/{ $started } compilati, { $dl_done }/{ $dl_started } scaricati ({ $mb } MB)
+progress-counts-started = { $started } compilazioni avviate
+progress-started-builds = Compilazioni avviate ({ $count }):
 progress-build-line = { "  - " }{ $name } [building]
 progress-build-item = { "  - " }{ $status ->
     [done] { $name } [done]

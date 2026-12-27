@@ -151,8 +151,10 @@ fn extract_drv_exact(rest: &str) -> Option<&str> {
 }
 
 fn parse_build_lines(s: &str) -> Option<ProgressEvent> {
+    // Without a tty, Guix prints download progress as dots with no newline.
+    let s = s.trim_start_matches('.');
     if let Some(rest) = s.strip_prefix("building ") {
-        if let Some(drv) = extract_drv_exact(rest) {
+        if let Some(drv) = extract_drv_exact(rest.strip_suffix("...").unwrap_or(rest)) {
             return Some(ProgressEvent::BuildStart {
                 drv: drv.to_owned(),
             });
@@ -314,6 +316,35 @@ mod tests {
                 assert!(log_path.is_none());
             }
             other => panic!("expected BuildFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn building_with_ellipsis_is_a_build_start() {
+        let e = parse(ProgressStream::Stderr, "building /gnu/store/abc-foo.drv...");
+        match e {
+            ProgressEvent::BuildStart { drv } => assert_eq!(drv, "/gnu/store/abc-foo.drv"),
+            other => panic!("expected BuildStart, got {other:?}"),
+        }
+
+        for text in [
+            "building profile with 1 package...",
+            "building package cache...",
+        ] {
+            let e = parse(ProgressStream::Stderr, text);
+            assert!(matches!(e, ProgressEvent::Line { .. }), "got {e:?}");
+        }
+    }
+
+    #[test]
+    fn building_after_progress_dots_is_a_build_start() {
+        let e = parse(
+            ProgressStream::Stderr,
+            "...........building /gnu/store/abc-foo.drv...",
+        );
+        match e {
+            ProgressEvent::BuildStart { drv } => assert_eq!(drv, "/gnu/store/abc-foo.drv"),
+            other => panic!("expected BuildStart, got {other:?}"),
         }
     }
 

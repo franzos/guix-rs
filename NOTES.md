@@ -115,7 +115,7 @@ Three non-obvious bits:
 - **Parent must close its copy of the write fd post-spawn.** Otherwise the fd-3 reader never sees EOF when the child exits. Hit this in testing; fix is in `op.rs` after `cmd.spawn()`.
 - **The payload exits 1 itself on failure.** The machine REPL survives an exception and exits 0 at the end of its input. The code Guix quit with can't be read in Guile 3.0.11, so only success or failure is reported.
 
-The legacy stderr-parsing path (`parsers/progress.rs`) still drives `system().pull()` and `system().reconfigure()` — those go through `pkexec` and the fd-3 trick doesn't survive the privilege boundary (see next section). Both paths emit the same `ProgressEvent` enum, so the GUI doesn't care which source produced an event.
+The legacy stderr-parsing path (`parsers/progress.rs`) still drives `system().pull()` and `system().reconfigure()` — those go through `pkexec` and the fd-3 trick doesn't survive the privilege boundary (see next section). Both paths emit the same `ProgressEvent` enum, but stderr carries less: see "Streaming progress events".
 
 ### `LC_ALL=C` is mandatory on every guix spawn
 
@@ -174,12 +174,14 @@ mtimes of the three profile symlinks drive the "Last pulled / Last reconfigured"
 
 Variants you'll see most:
 
-- `BuildStart` / `BuildDone` / `BuildFailed` — daemon build events. `.drv` paths are real and complete.
-- `SubstituteDownload { item, bytes_done, bytes_total }` / `SubstituteDownloadDone { item, bytes_total }` — substitute fetches. The two-event split (progress + done) lets the structured view show a real download counter.
+- `BuildStart` / `BuildDone` / `BuildFailed` — daemon build events. `.drv` paths are real and complete. System pull and reconfigure don't get `BuildDone`.
+- `SubstituteDownload { item, bytes_done, bytes_total }` / `SubstituteDownloadDone { item, bytes_total }` — substitute fetches. Only fd-3 ops emit the done event. The two-event split (progress + done) lets the structured view show a real download counter.
 - `Line { stream, text, redraw }` — fallback for anything we don't classify. `redraw: true` means the line was `\r`-terminated (in-place update).
 - `ExitSummary { code, duration_secs }` — synthesised at end-of-stream by the operation driver, always last.
 
-Unmapped events from the REPL fd-3 stream land as `[repl-op] (raw-sexp)` Line events; the GUI hides those unless `GUIX_GUI_DEBUG_EVENTS=1` is set.
+Unmapped events from the REPL fd-3 stream land as `[repl-op] (raw-sexp)` Line events; the GUI log hides those unless `GUIX_GUI_DEBUG_EVENTS=1` is set, and `Summary` never uses them as the last status line.
+
+System pull and reconfigure run at Guix's default verbosity 1 with stderr on a pipe. Guix then prints `building /gnu/store/….drv...` when a build starts and nothing when it succeeds. Download progress is dots without a newline, so they can end up in front of the next line. For these two operations the overlay lists the started builds and leaves out the bar, the build states and the downloads.
 
 ### `Operation` drop = cancel — hold the whole struct, not just its stream
 

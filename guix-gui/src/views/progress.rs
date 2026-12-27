@@ -4,28 +4,35 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::app::{bootstrap_help_message, op_supports_cancel, ActiveOp, App, Message};
+use crate::operation_subscription::OpKind;
 use crate::progress_summary::{BuildStatus, ProgressSummary, Stage, StageLabel};
 
 pub fn view<'a>(app: &'a App, op: &'a ActiveOp) -> Element<'a, Message> {
     let summary = &op.progress;
     let title_line = title_row(op, summary);
-    let stage_line = stage_row(summary);
+    let stage_line = stage_row(op.kind, summary);
 
     let mut body: Column<'a, Message> = Column::new().spacing(10).width(Length::Fill);
     body = body.push(title_line);
     body = body.push(stage_line);
 
-    if let Some(running) = running_builds_section(summary) {
-        body = body.push(running);
-    }
-    if let Some(downloads) = downloads_section(summary) {
-        body = body.push(downloads);
-    }
-    if let Some(downloads_done) = finished_downloads_section(summary) {
-        body = body.push(downloads_done);
-    }
-    if let Some(done) = finished_builds_section(summary) {
-        body = body.push(done);
+    if reports_starts_only(op.kind) {
+        if let Some(started) = started_builds_section(summary) {
+            body = body.push(started);
+        }
+    } else {
+        if let Some(running) = running_builds_section(summary) {
+            body = body.push(running);
+        }
+        if let Some(downloads) = downloads_section(summary) {
+            body = body.push(downloads);
+        }
+        if let Some(downloads_done) = finished_downloads_section(summary) {
+            body = body.push(downloads_done);
+        }
+        if let Some(done) = finished_builds_section(summary) {
+            body = body.push(done);
+        }
     }
     if let Some(last) = summary.last_status_line.as_deref() {
         let hint: Element<'_, Message> = text(crate::t!("progress-last", line = last.to_string()))
@@ -70,16 +77,29 @@ fn title_row<'a>(op: &'a ActiveOp, summary: &'a ProgressSummary) -> Element<'a, 
     .into()
 }
 
-fn stage_row<'a>(summary: &'a ProgressSummary) -> Element<'a, Message> {
-    let mb = (summary.bytes_downloaded as f64) / (1024.0 * 1024.0);
-    let counts = crate::t!(
-        "progress-counts",
-        built = summary.build_count_done,
-        started = summary.build_count_started,
-        dl_done = summary.download_count_done,
-        dl_started = summary.download_count_started,
-        mb = format!("{mb:.1}")
-    );
+/// At its default verbosity Guix prints no build completions or download lines.
+fn reports_starts_only(kind: OpKind) -> bool {
+    matches!(kind, OpKind::SystemPull | OpKind::Reconfigure)
+}
+
+fn stage_row<'a>(kind: OpKind, summary: &'a ProgressSummary) -> Element<'a, Message> {
+    let starts_only = reports_starts_only(kind);
+    let counts = if starts_only {
+        crate::t!(
+            "progress-counts-started",
+            started = summary.build_count_started
+        )
+    } else {
+        let mb = (summary.bytes_downloaded as f64) / (1024.0 * 1024.0);
+        crate::t!(
+            "progress-counts",
+            built = summary.build_count_done,
+            started = summary.build_count_started,
+            dl_done = summary.download_count_done,
+            dl_started = summary.download_count_started,
+            mb = format!("{mb:.1}")
+        )
+    };
     let header = row![
         text(summary.stage.label()).size(16),
         Space::new().width(Length::Fill),
@@ -88,12 +108,38 @@ fn stage_row<'a>(summary: &'a ProgressSummary) -> Element<'a, Message> {
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
+    if starts_only {
+        return header.into();
+    }
+
     let bar: Element<'_, Message> = match summary.percent_complete() {
         Some(p) => progress_bar(0.0..=1.0, p).girth(8).into(),
         None => progress_bar(0.0..=1.0, 0.0).girth(8).into(),
     };
 
     column![header, bar].spacing(6).into()
+}
+
+fn started_builds_section<'a>(summary: &'a ProgressSummary) -> Option<Element<'a, Message>> {
+    if summary.builds.is_empty() {
+        return None;
+    }
+    let mut col: Column<'a, Message> = Column::new().spacing(2);
+    col = col.push(
+        text(crate::t!(
+            "progress-started-builds",
+            count = summary.builds.len()
+        ))
+        .size(14),
+    );
+    for b in summary.builds.values() {
+        let line: Element<'_, Message> = text(format!("  - {}", b.pretty_name))
+            .size(12)
+            .font(crate::styles::MONO)
+            .into();
+        col = col.push(line);
+    }
+    Some(col.into())
 }
 
 fn running_builds_section<'a>(summary: &'a ProgressSummary) -> Option<Element<'a, Message>> {
@@ -386,6 +432,17 @@ mod tests {
             drv: "/gnu/store/abc-foo.drv".into(),
         }]);
         let _ = view(&app, &op);
+    }
+
+    #[test]
+    fn view_renders_started_only_ops() {
+        for kind in [OpKind::SystemPull, OpKind::Reconfigure] {
+            let (app, mut op) = fake_op(&[ProgressEvent::BuildStart {
+                drv: "/gnu/store/abc-foo.drv".into(),
+            }]);
+            op.kind = kind;
+            let _ = view(&app, &op);
+        }
     }
 
     #[test]

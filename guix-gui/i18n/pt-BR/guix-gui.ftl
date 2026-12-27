@@ -199,6 +199,8 @@ about-built-with-detail = As licenças de cada crate estão listadas nos respect
 progress-last = Último: { $line }
 progress-running = Executando ({ $count }):
 progress-counts = { $built }/{ $started } compilados, { $dl_done }/{ $dl_started } baixados ({ $mb } MB)
+progress-counts-started = { $started } compilações iniciadas
+progress-started-builds = Compilações iniciadas ({ $count }):
 progress-build-line = { "  - " }{ $name } [building]
 progress-build-item = { "  - " }{ $status ->
     [done] { $name } [done]

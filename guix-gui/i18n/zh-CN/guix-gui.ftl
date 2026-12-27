@@ -184,6 +184,8 @@ about-built-with-detail = 各个 crate 的许可证列在其各自的仓库中�
 progress-last = 最近：{ $line }
 progress-running = 正在运行（{ $count }）：
 progress-counts = 已构建 { $built }/{ $started }，已下载 { $dl_done }/{ $dl_started }（{ $mb } MB）
+progress-counts-started = 已开始 { $started } 个构建
+progress-started-builds = 已开始的构建（{ $count }）：
 progress-build-line = { "  - " }{ $name } [building]
 progress-build-item = { "  - " }{ $status ->
     [done] { $name } [done]

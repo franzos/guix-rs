@@ -54,7 +54,7 @@ pub struct DownloadEntry {
     pub pretty_name: String,
     pub bytes_done: u64,
     pub bytes_total: Option<u64>,
-    /// Stderr-parsed ops never emit `SubstituteDownloadDone` — see NOTES.md.
+    /// Set by `SubstituteDownloadDone`, which only fd-3 ops emit.
     pub done: bool,
 }
 
@@ -84,9 +84,6 @@ pub struct Summary {
     pub started_at: Option<Instant>,
     pub finished_at: Option<Instant>,
     pub failure: Option<Failure>,
-    pub would_build_count: Option<usize>,
-    pub would_download_count: Option<usize>,
-    pub would_download_bytes: Option<u64>,
 }
 
 impl Default for Summary {
@@ -105,9 +102,6 @@ impl Default for Summary {
             started_at: None,
             finished_at: None,
             failure: None,
-            would_build_count: None,
-            would_download_count: None,
-            would_download_bytes: None,
         }
     }
 }
@@ -243,11 +237,11 @@ impl Summary {
                 if let Some(entry) = self.downloads.get_mut(item) {
                     let was_already_done = entry.done;
                     entry.done = true;
-                    if let Some(total) = bytes_total {
-                        entry.bytes_done = (*total).max(entry.bytes_done);
-                        if entry.bytes_total.is_none() {
-                            entry.bytes_total = Some(*total);
-                        }
+                    entry.bytes_total = entry.bytes_total.or(*bytes_total);
+                    if let Some(total) = bytes_total.or(entry.bytes_total) {
+                        let remaining = total.saturating_sub(entry.bytes_done);
+                        self.bytes_downloaded = self.bytes_downloaded.saturating_add(remaining);
+                        entry.bytes_done += remaining;
                     }
                     if !was_already_done {
                         self.download_count_done += 1;
@@ -255,6 +249,9 @@ impl Summary {
                 } else {
                     self.download_count_started += 1;
                     self.download_count_done += 1;
+                    self.bytes_downloaded = self
+                        .bytes_downloaded
+                        .saturating_add(bytes_total.unwrap_or(0));
                     self.downloads.insert(
                         item.clone(),
                         DownloadEntry {
@@ -272,7 +269,7 @@ impl Summary {
             }
             ProgressEvent::Line { text, .. } => {
                 let trimmed = text.trim_end_matches(['\r', '\n']);
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !trimmed.starts_with("[repl-op]") {
                     self.last_status_line = Some(trimmed.to_string());
                 }
                 if text.contains("Updating channel")
@@ -291,14 +288,9 @@ impl Summary {
                     self.advance_to(Stage::Done);
                 }
             }
-            ProgressEvent::WouldBuild { items, .. } => {
-                self.would_build_count = Some(items.len());
-            }
-            ProgressEvent::WouldDownload { bytes, items } => {
-                self.would_download_count = Some(items.len());
-                self.would_download_bytes = Some(*bytes);
-            }
             ProgressEvent::SubstituteLookup { .. }
+            | ProgressEvent::WouldBuild { .. }
+            | ProgressEvent::WouldDownload { .. }
             | ProgressEvent::BuildPhase { .. }
             | ProgressEvent::StorePathListed { .. }
             | ProgressEvent::DryRunHeader { .. }
@@ -313,17 +305,13 @@ impl Summary {
         Some(end.duration_since(start))
     }
 
-    /// `None` until a total is known; prefers the up-front `Would*` totals.
+    /// Finished over started builds and downloads; `None` until one starts.
     #[must_use]
     pub fn percent_complete(&self) -> Option<f32> {
         if matches!(self.stage, Stage::Done) {
             return Some(1.0);
         }
-        let build_total = self.would_build_count.unwrap_or(self.build_count_started);
-        let dl_total = self
-            .would_download_count
-            .unwrap_or(self.download_count_started);
-        let total = build_total + dl_total;
+        let total = self.build_count_started + self.download_count_started;
         if total == 0 {
             return None;
         }
@@ -579,27 +567,37 @@ mod tests {
     }
 
     #[test]
-    fn would_build_total_drives_percent_denominator() {
+    fn repl_op_lines_are_not_status() {
         let mut s = Summary::new();
-        // Up-front plan: three derivations to build, no downloads.
-        s.ingest(&ProgressEvent::WouldBuild {
-            bytes: 0,
-            items: vec![
-                "/gnu/store/a-foo.drv".into(),
-                "/gnu/store/b-bar.drv".into(),
-                "/gnu/store/c-baz.drv".into(),
-            ],
+        s.ingest(&line("Updating channel 'guix' from ..."));
+        s.ingest(&line("[repl-op] (some-unknown-tag x)"));
+        assert_eq!(
+            s.last_status_line.as_deref(),
+            Some("Updating channel 'guix' from ...")
+        );
+    }
+
+    #[test]
+    fn finished_download_counts_remaining_bytes() {
+        let mut s = Summary::new();
+        s.ingest(&ProgressEvent::SubstituteDownload {
+            item: "/gnu/store/x-foo".into(),
+            bytes_done: 600,
+            bytes_total: Some(1000),
         });
-        // Only the first build has actually started and finished.
-        s.ingest(&ProgressEvent::BuildStart {
-            drv: "/gnu/store/a-foo.drv".into(),
+        let done = ProgressEvent::SubstituteDownloadDone {
+            item: "/gnu/store/x-foo".into(),
+            bytes_total: Some(1000),
+        };
+        s.ingest(&done);
+        assert_eq!(s.bytes_downloaded, 1000);
+        s.ingest(&done);
+        assert_eq!(s.bytes_downloaded, 1000);
+
+        s.ingest(&ProgressEvent::SubstituteDownloadDone {
+            item: "/gnu/store/y-bar".into(),
+            bytes_total: Some(500),
         });
-        s.ingest(&ProgressEvent::BuildDone {
-            drv: "/gnu/store/a-foo.drv".into(),
-        });
-        assert_eq!(s.build_count_started, 1);
-        assert_eq!(s.would_build_count, Some(3));
-        // Denominator must be the would-build total of 3, not the started 1.
-        assert_eq!(s.percent_complete(), Some(1.0 / 3.0));
+        assert_eq!(s.bytes_downloaded, 1500);
     }
 }
