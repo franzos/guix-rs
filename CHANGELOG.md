@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+- No false warning about a missing polkit agent on GNOME
+- Cancelling the password prompt no longer looks like a failure
+- "Last reconfigured" updates right after a system update
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
