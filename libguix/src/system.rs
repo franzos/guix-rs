@@ -1,6 +1,8 @@
 //! `guix system` operations, including the pkexec'd `reconfigure` and
 //! root-catalog `pull`. See NOTES.md for the two-catalog distinction.
 
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::GuixError;
@@ -196,6 +198,7 @@ const AGENT_NAMES: &[&str] = &[
     "polkit-efl-auth",
     "polkit-1-auth-a",
     "polkit-dumb-agent",
+    "gnome-shell",
 ];
 
 /// `TASK_COMM_LEN - 1` — kernel caps `/proc/<pid>/comm` at 15 visible chars.
@@ -217,11 +220,14 @@ const fn truncate_comm(s: &str) -> &str {
     }
 }
 
-/// Best-effort `/proc/*/comm` scan against [`AGENT_NAMES`]. Non-Linux
-/// returns `true` (skip).
+/// Best-effort `/proc/*/comm` scan of the current user's processes against
+/// [`AGENT_NAMES`]. Non-Linux returns `true` (skip).
 #[cfg(target_os = "linux")]
 fn auth_agent_present_scan() -> bool {
-    auth_agent_present_in(Path::new("/proc"))
+    let Ok(own) = std::fs::metadata("/proc/self") else {
+        return false;
+    };
+    auth_agent_present_in(Path::new("/proc"), own.uid())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -230,7 +236,7 @@ fn auth_agent_present_scan() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn auth_agent_present_in(proc_root: &Path) -> bool {
+pub(crate) fn auth_agent_present_in(proc_root: &Path, uid: u32) -> bool {
     // Guix's `wrap-program` renames the real binary to `.NAME-real`.
     let needles: Vec<String> = AGENT_NAMES
         .iter()
@@ -248,6 +254,10 @@ pub(crate) fn auth_agent_present_in(proc_root: &Path) -> bool {
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
         {
+            continue;
+        }
+        // GDM's login screen runs a gnome-shell under its own user.
+        if !entry.metadata().is_ok_and(|m| m.uid() == uid) {
             continue;
         }
         let comm_path = path.join("comm");
@@ -470,13 +480,18 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn owner_of(path: &Path) -> u32 {
+        std::fs::metadata(path).expect("metadata").uid()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn auth_agent_present_in_fake_proc_detects_lxqt() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let pid_dir = tmp.path().join("123");
         std::fs::create_dir(&pid_dir).expect("mkdir");
         std::fs::write(pid_dir.join("comm"), "lxqt-policykit-\n").expect("write comm");
-        assert!(auth_agent_present_in(tmp.path()));
+        assert!(auth_agent_present_in(tmp.path(), owner_of(tmp.path())));
     }
 
     #[cfg(target_os = "linux")]
@@ -486,11 +501,11 @@ mod tests {
         let pid_dir = tmp.path().join("456");
         std::fs::create_dir(&pid_dir).expect("mkdir");
         std::fs::write(pid_dir.join("comm"), "bash\n").expect("write comm");
-        assert!(!auth_agent_present_in(tmp.path()));
+        assert!(!auth_agent_present_in(tmp.path(), owner_of(tmp.path())));
 
         let pid_dir2 = tmp.path().join("789");
         std::fs::create_dir(&pid_dir2).expect("mkdir");
-        assert!(!auth_agent_present_in(tmp.path()));
+        assert!(!auth_agent_present_in(tmp.path(), owner_of(tmp.path())));
     }
 
     #[cfg(target_os = "linux")]
@@ -501,7 +516,10 @@ mod tests {
             let pid = tmp.path().join("42");
             std::fs::create_dir(&pid).expect("mkdir");
             std::fs::write(pid.join("comm"), format!("{comm}\n")).expect("write comm");
-            assert!(auth_agent_present_in(tmp.path()), "{comm}");
+            assert!(
+                auth_agent_present_in(tmp.path(), owner_of(tmp.path())),
+                "{comm}"
+            );
         }
     }
 
@@ -514,8 +532,50 @@ mod tests {
         std::fs::create_dir(&pid_dir).expect("mkdir");
         std::fs::write(pid_dir.join("comm"), "xfce-polkit-imp\n").expect("write");
         assert!(
-            !auth_agent_present_in(tmp.path()),
+            !auth_agent_present_in(tmp.path(), owner_of(tmp.path())),
             "prefix-only match must not trigger"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auth_agent_present_in_detects_gnome_shell() {
+        for comm in ["gnome-shell", ".gnome-shell-re"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let pid = tmp.path().join("42");
+            std::fs::create_dir(&pid).expect("mkdir");
+            std::fs::write(pid.join("comm"), format!("{comm}\n")).expect("write comm");
+            assert!(
+                auth_agent_present_in(tmp.path(), owner_of(tmp.path())),
+                "{comm}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auth_agent_present_in_rejects_gnome_shell_calendar_server() {
+        for comm in ["gnome-shell-cal", ".gnome-shell-ca"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let pid = tmp.path().join("42");
+            std::fs::create_dir(&pid).expect("mkdir");
+            std::fs::write(pid.join("comm"), format!("{comm}\n")).expect("write comm");
+            assert!(
+                !auth_agent_present_in(tmp.path(), owner_of(tmp.path())),
+                "{comm}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auth_agent_present_in_skips_other_users() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid = tmp.path().join("42");
+        std::fs::create_dir(&pid).expect("mkdir");
+        std::fs::write(pid.join("comm"), "lxqt-policykit-\n").expect("write comm");
+        let owner = owner_of(tmp.path());
+        assert!(auth_agent_present_in(tmp.path(), owner));
+        assert!(!auth_agent_present_in(tmp.path(), owner.wrapping_add(1)));
     }
 }
