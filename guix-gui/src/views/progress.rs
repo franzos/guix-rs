@@ -5,7 +5,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::app::{bootstrap_help_message, op_supports_cancel, ActiveOp, App, Message};
 use crate::operation_subscription::OpKind;
-use crate::progress_summary::{BuildStatus, ProgressSummary, Stage, StageLabel};
+use crate::progress_summary::{result_text, BuildStatus, ProgressSummary, Stage, StageLabel};
 
 pub fn view<'a>(app: &'a App, op: &'a ActiveOp) -> Element<'a, Message> {
     let summary = &op.progress;
@@ -336,14 +336,7 @@ fn footer_row<'a>(app: &'a App, op: &'a ActiveOp) -> Element<'a, Message> {
             .push(cancel_el)
             .push(text(running_status_text(&op.progress)));
     } else {
-        let summary_text = match &op.progress.failure {
-            Some(f) => crate::progress_summary::failure_text(f),
-            None => match op.final_code {
-                Some(0) => crate::t!("app-done"),
-                Some(code) => crate::t!("app-failed-exit", code = code),
-                None => crate::t!("app-ended-no-summary"),
-            },
-        };
+        let summary_text = result_text(op.kind, op.progress.failure.as_ref(), op.final_code);
         footer = footer
             .push(button(text(crate::t!("common-close"))).on_press(Message::DismissOverlay))
             .push(text(summary_text));

@@ -32,6 +32,7 @@ app-hide-log = Ocultar log
 # Status label shown in the progress overlay.
 app-done = Concluído.
 app-failed-exit = Falhou (saída { $code }).
+app-auth-refused = A solicitação de senha foi cancelada ou o acesso foi negado. O sistema não foi alterado.
 app-ended-no-summary = Terminou sem resumo de saída.
 app-op-title = { $label } (op #{ $id })
 app-cancel-pkexec-tooltip = Não dá para cancelar operações privilegiadas — o kernel não permite sinalizar processos de propriedade do root. Espere terminar.

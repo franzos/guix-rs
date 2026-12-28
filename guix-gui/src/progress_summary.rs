@@ -3,6 +3,8 @@
 
 pub use libguix::progress::{BuildStatus, Failure, Stage, Summary as ProgressSummary};
 
+use crate::operation_subscription::OpKind;
+
 pub trait StageLabel {
     fn label(self) -> String;
 }
@@ -19,6 +21,23 @@ impl StageLabel for Stage {
             Stage::Done => crate::t!("stage-done"),
             Stage::Failed => crate::t!("stage-failed"),
         }
+    }
+}
+
+/// `pkexec` exits with 126 or 127 for a cancelled prompt and for refused access; agents differ on which.
+pub fn auth_refused(kind: OpKind, code: Option<i32>) -> bool {
+    matches!(kind, OpKind::Reconfigure | OpKind::SystemPull) && matches!(code, Some(126 | 127))
+}
+
+pub fn result_text(kind: OpKind, failure: Option<&Failure>, code: Option<i32>) -> String {
+    if auth_refused(kind, code) {
+        return crate::t!("app-auth-refused");
+    }
+    match (failure, code) {
+        (Some(f), _) => failure_text(f),
+        (None, Some(0)) => crate::t!("app-done"),
+        (None, Some(code)) => crate::t!("app-failed-exit", code = code),
+        (None, None) => crate::t!("app-ended-no-summary"),
     }
 }
 

@@ -31,6 +31,7 @@ app-show-log = Afficher le journal
 app-hide-log = Masquer le journal
 app-done = Terminé.
 app-failed-exit = Échec (sortie { $code }).
+app-auth-refused = L'invite de mot de passe a été annulée ou l'accès a été refusé. Le système n'a pas été modifié.
 app-ended-no-summary = Terminé sans résumé de sortie.
 app-op-title = { $label } (op n°{ $id })
 app-cancel-pkexec-tooltip = Impossible d'annuler les opérations privilégiées — le noyau n'autorise pas l'envoi de signaux aux processus appartenant à root. Attends qu'elle se termine.

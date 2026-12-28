@@ -31,6 +31,7 @@ app-show-log = Mostra log
 app-hide-log = Nascondi log
 app-done = Fatto.
 app-failed-exit = Non riuscito (uscita { $code }).
+app-auth-refused = La richiesta di password è stata annullata o l'accesso è stato negato. Il sistema non è stato modificato.
 app-ended-no-summary = Terminato senza riepilogo di uscita.
 app-op-title = { $label } (op #{ $id })
 app-cancel-pkexec-tooltip = Impossibile annullare le operazioni privilegiate — il kernel non consente di inviare segnali ai processi di root. Attendi il completamento.

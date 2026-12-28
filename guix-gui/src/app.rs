@@ -1489,16 +1489,17 @@ impl App {
                     .is_some_and(|op| refreshes_installed(op.kind, op.final_code));
                 // Keep the Updates-tab privileged-help card in sync with the
                 // outcome of a system pull / reconfigure. The agent check is
-                // advisory now, so a no-agent op still runs and fails at
-                // runtime (pkexec ~127); success clears the card, failure
-                // surfaces the generic help unless a NoAgentWarning (more
-                // specific) is already showing.
-                let priv_help_update: Option<(OpKind, bool, String)> = self
+                // advisory, so a no-agent op still runs and fails at
+                // runtime (pkexec 127). Success clears the card, a refused
+                // prompt clears only a Failed one, and any other failure
+                // surfaces the generic help unless a card is already showing.
+                let priv_help_update: Option<(OpKind, bool, bool, String)> = self
                     .active_op
                     .as_ref()
                     .filter(|op| matches!(op.kind, OpKind::SystemPull | OpKind::Reconfigure))
                     .map(|op| {
                         let success = op.final_code == Some(0);
+                        let refused = crate::progress_summary::auth_refused(op.kind, op.final_code);
                         let detail = match &op.progress.failure {
                             Some(f) => crate::progress_summary::failure_text(f),
                             None => match op.final_code {
@@ -1506,11 +1507,21 @@ impl App {
                                 None => crate::t!("updates-privileged-help-failure-generic"),
                             },
                         };
-                        (op.kind, success, detail)
+                        (op.kind, success, refused, detail)
                     });
-                if let Some((kind, success, detail)) = priv_help_update {
+                if let Some((kind, success, refused, detail)) = priv_help_update {
                     if success {
                         if self.updates.privileged_help.as_ref().map(|h| h.kind) == Some(kind) {
+                            self.updates.privileged_help = None;
+                        }
+                    } else if refused {
+                        if matches!(
+                            &self.updates.privileged_help,
+                            Some(PrivilegedHelp {
+                                kind: k,
+                                reason: PrivilegedHelpReason::Failed(_),
+                            }) if *k == kind
+                        ) {
                             self.updates.privileged_help = None;
                         }
                     } else if self.updates.privileged_help.is_none() {
@@ -2336,11 +2347,8 @@ impl App {
                 .push(button(text(crate::t!("common-close"))).on_press(Message::DismissOverlay))
                 .push(help_col);
         } else {
-            let summary = match op.final_code {
-                Some(0) => crate::t!("app-done"),
-                Some(code) => crate::t!("app-failed-exit", code = code),
-                None => crate::t!("app-ended-no-summary"),
-            };
+            // The log above already names a failed build.
+            let summary = crate::progress_summary::result_text(op.kind, None, op.final_code);
             footer = footer
                 .push(button(text(crate::t!("common-close"))).on_press(Message::DismissOverlay))
                 .push(text(summary));
@@ -3603,5 +3611,119 @@ pub(crate) mod tests {
         assert_eq!(app.search.selected, None);
         assert!(!app.search.sandboxed);
         assert!(app.search.pending_swap.is_none());
+    }
+
+    const AUTH_REFUSED: &str =
+        "The password prompt was cancelled or access was refused. The system was not changed.";
+
+    fn finish_op(app: &mut App, kind: OpKind, mut events: Vec<ProgressEvent>, code: i32) {
+        app.active_op = Some(ActiveOp {
+            kind,
+            ..finished_pull_op(None, false)
+        });
+        events.push(ProgressEvent::ExitSummary {
+            code,
+            duration_secs: 1.0,
+        });
+        let _ = app.update(Message::Progress(OpEvent::Progress(events)));
+        let _ = app.update(Message::Progress(OpEvent::Finished));
+    }
+
+    async fn assert_footers(app: &mut App, progress: &str, log: &str) {
+        app.guix = Some(missing_guix());
+        for (show_log, expected) in [(false, progress), (true, log)] {
+            app.show_log = show_log;
+            let shown = rendered_text(app).await;
+            assert!(
+                shown.lines().any(|l| l == expected),
+                "show_log={show_log}, expected {expected:?} in:\n{shown}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn footers_explain_a_refused_password_prompt() {
+        for kind in [OpKind::Reconfigure, OpKind::SystemPull] {
+            for code in [126, 127] {
+                let mut app = test_app();
+                finish_op(&mut app, kind, Vec::new(), code);
+                assert_footers(&mut app, AUTH_REFUSED, AUTH_REFUSED).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn footers_show_the_exit_code_of_other_failures() {
+        for (kind, code) in [(OpKind::Reconfigure, 1), (OpKind::Pull, 127)] {
+            let mut app = test_app();
+            finish_op(&mut app, kind, Vec::new(), code);
+            let expected = format!("Failed (exit {code}).");
+            assert_footers(&mut app, &expected, &expected).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_progress_footer_names_the_failed_build() {
+        let mut app = test_app();
+        let failed = ProgressEvent::BuildFailed {
+            drv: "/gnu/store/abc-foo.drv".into(),
+            log_path: None,
+        };
+        finish_op(&mut app, OpKind::Reconfigure, vec![failed], 1);
+        let detail = crate::progress_summary::failure_text(
+            app.active_op
+                .as_ref()
+                .and_then(|op| op.progress.failure.as_ref())
+                .expect("failure"),
+        );
+        assert_ne!(detail, "Failed (exit 1).");
+        assert_footers(&mut app, &detail, "Failed (exit 1).").await;
+    }
+
+    #[test]
+    fn refused_password_prompt_opens_no_terminal_card() {
+        for kind in [OpKind::Reconfigure, OpKind::SystemPull] {
+            for code in [126, 127] {
+                let mut app = test_app();
+                finish_op(&mut app, kind, Vec::new(), code);
+                let help = &app.updates.privileged_help;
+                assert!(help.is_none(), "{kind:?} exit {code}: {help:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn refused_password_prompt_keeps_the_missing_agent_warning() {
+        let mut app = test_app();
+        app.updates.privileged_help = Some(PrivilegedHelp {
+            kind: OpKind::Reconfigure,
+            reason: PrivilegedHelpReason::NoAgentWarning,
+        });
+        finish_op(&mut app, OpKind::Reconfigure, Vec::new(), 127);
+        assert!(matches!(
+            app.updates.privileged_help,
+            Some(PrivilegedHelp {
+                kind: OpKind::Reconfigure,
+                reason: PrivilegedHelpReason::NoAgentWarning,
+            })
+        ));
+    }
+
+    #[test]
+    fn refused_retry_closes_only_its_own_failed_card() {
+        for (retry, closes) in [(OpKind::Reconfigure, true), (OpKind::SystemPull, false)] {
+            let mut app = test_app();
+            finish_op(&mut app, OpKind::Reconfigure, Vec::new(), 1);
+            assert!(matches!(
+                &app.updates.privileged_help,
+                Some(PrivilegedHelp {
+                    kind: OpKind::Reconfigure,
+                    reason: PrivilegedHelpReason::Failed(error),
+                }) if error == "Failed (exit 1)."
+            ));
+            finish_op(&mut app, retry, Vec::new(), 126);
+            let help = &app.updates.privileged_help;
+            assert_eq!(help.is_none(), closes, "{retry:?}: {help:?}");
+        }
     }
 }

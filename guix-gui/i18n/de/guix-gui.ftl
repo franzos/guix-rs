@@ -31,6 +31,7 @@ app-show-log = Log anzeigen
 app-hide-log = Log ausblenden
 app-done = Fertig.
 app-failed-exit = Fehlgeschlagen (Exit { $code }).
+app-auth-refused = Die Passwortabfrage wurde abgebrochen oder der Zugriff verweigert. Das System wurde nicht verändert.
 app-ended-no-summary = Beendet ohne Exit-Zusammenfassung.
 app-op-title = { $label } (Op #{ $id })
 app-cancel-pkexec-tooltip = Privilegierte Operationen lassen sich nicht abbrechen — der Kernel erlaubt kein Signalisieren von Prozessen, die root gehören. Warte, bis sie fertig sind.

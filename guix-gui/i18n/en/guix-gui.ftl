@@ -35,6 +35,7 @@ app-hide-log = Hide log
 # Status label shown in the progress overlay.
 app-done = Done.
 app-failed-exit = Failed (exit { $code }).
+app-auth-refused = The password prompt was cancelled or access was refused. The system was not changed.
 app-ended-no-summary = Ended without exit summary.
 app-op-title = { $label } (op #{ $id })
 app-cancel-pkexec-tooltip = Cannot cancel privileged operations — the kernel doesn't allow signaling root-owned processes. Wait for it to complete.

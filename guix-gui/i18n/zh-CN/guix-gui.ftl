@@ -32,6 +32,7 @@ app-hide-log = 隐藏日志
 # Status label shown in the progress overlay.
 app-done = 完成。
 app-failed-exit = 失败（退出码 { $code }）。
+app-auth-refused = 密码提示已取消或访问被拒绝。系统未作更改。
 app-ended-no-summary = 结束时无退出摘要。
 app-op-title = { $label }（操作 #{ $id }）
 app-cancel-pkexec-tooltip = 无法取消特权操作——内核不允许向 root 拥有的进程发送信号。请等待其完成。
