@@ -1487,6 +1487,10 @@ impl App {
                     .active_op
                     .as_ref()
                     .is_some_and(|op| refreshes_installed(op.kind, op.final_code));
+                let reconfigured = matches!(
+                    self.active_op.as_ref(),
+                    Some(op) if op.kind == OpKind::Reconfigure && op.final_code == Some(0)
+                );
                 // Keep the Updates-tab privileged-help card in sync with the
                 // outcome of a system pull / reconfigure. The agent check is
                 // advisory, so a no-agent op still runs and fails at
@@ -1611,6 +1615,8 @@ impl App {
                         self.spawn_installed_refresh(),
                         self.spawn_desktop_menu_refresh(),
                     ])
+                } else if reconfigured {
+                    self.spawn_pull_mtimes_refresh()
                 } else {
                     Task::none()
                 };
@@ -3284,6 +3290,29 @@ pub(crate) mod tests {
                 .filter(|m| matches!(m, Message::PullMtimesLoaded(t) if t.loaded))
                 .count();
             assert_eq!(loads, 1, "{tab:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_reconfigure_reloads_the_times() {
+        for (code, reloads) in [(0, true), (1, false)] {
+            let mut app = test_app();
+            app.guix = Some(libguix::__test_support::guix_with_binary(
+                fake_profile().join("bin/guix"),
+            ));
+            app.active_op = Some(ActiveOp {
+                kind: OpKind::Reconfigure,
+                ..finished_pull_op(Some(code), false)
+            });
+            let sent = messages(app.update(Message::Progress(OpEvent::Finished))).await;
+            if reloads {
+                assert!(
+                    matches!(sent.as_slice(), [Message::PullMtimesLoaded(t)] if t.loaded),
+                    "exit {code}: {sent:?}"
+                );
+            } else {
+                assert!(sent.is_empty(), "exit {code}: {sent:?}");
+            }
         }
     }
 
